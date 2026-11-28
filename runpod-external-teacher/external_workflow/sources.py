@@ -5,18 +5,19 @@ import math
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-STUDENT_MODES = ("restored", "public", "weak")
+STUDENT_MODES = ("restored", "public", "weak", "pki")
 
 
 def student_label(mode):
     if mode not in STUDENT_MODES:
-        raise ValueError("Choose restored, public or weak student explicitly")
-    return {"restored": None, "public": "public_student", "weak": "weak_student"}[mode]
+        raise ValueError("Choose restored, public, weak or pki student explicitly")
+    return {"restored": None, "public": "public_student", "weak": "weak_student",
+            "pki": "pki_student"}[mode]
 
 
 def lock_path(mode, root=ROOT):
     student_label(mode)
-    return Path(root) / ("models.weak.lock.json" if mode == "weak" else "models.lock.json")
+    return Path(root) / (f"models.{mode}.lock.json" if mode in ("weak", "pki") else "models.lock.json")
 
 
 def weight_file(spec):
@@ -38,13 +39,13 @@ def import_history(mode, role, locked=None):
     history = {"origin": "restored-local-sft" if restored else "external-public-sft",
                "historical_steps": 100000 if role == "student" else 8000,
                "historical_steps_status": "verified-local-completion" if restored else "publisher-reported"}
-    if role == "student" and mode == "weak":
-        spec = locked["models"]["weak_student"]
+    if role == "student" and mode in ("weak", "pki"):
+        spec = locked["models"][student_label(mode)]
         epochs = spec["publisher_reported_sft_epochs"]
         steps = spec.get("publisher_reported_sft_steps")
         if (type(epochs) not in (int, float) or not math.isfinite(epochs) or epochs <= 0
                 or steps is not None and (type(steps) is not int or steps <= 0)):
-            raise ValueError("Weak-student source must preserve its reported training history")
+            raise ValueError("Selected student source must preserve its reported training history")
         history.update(
             historical_steps=steps, historical_steps_status=(
                 "publisher-reported" if steps is not None else "unknown-publisher-reports-epochs"),
@@ -54,4 +55,6 @@ def import_history(mode, role, locked=None):
                                "claimed_base_model": spec["claimed_base_model"]})
         if steps is not None:
             history["historical_steps_source"] = spec["publisher_reported_sft_steps_source"]
+        if mode == "pki":
+            history["historical_source"]["claimed_base_model_status"] = spec["claimed_base_model_status"]
     return history

@@ -142,6 +142,27 @@ def student_source(work):
     return Path(read_json(pair_root(work) / "reports/restored_source/source.json")["fp32_checkpoint"])
 
 
+def pki_history(path, spec):
+    """Check card-reported steps/epochs, never infer or import training state."""
+    if spec.get("publisher_reported_sft_steps_source") != "README.md:training_results_final_row":
+        raise ValueError("PKI historical step evidence changed")
+    rows = []
+    for line in owned(path, "README.md").read_text(encoding="utf-8").splitlines():
+        if not line.strip().startswith("|"):
+            continue
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if len(cells) < 3:
+            continue
+        try:
+            epoch, step = float(cells[1]), int(cells[2])
+        except ValueError:
+            continue
+        rows.append((epoch, step))
+    if not rows or rows[-1] != (spec["publisher_reported_sft_epochs"],
+                               spec["publisher_reported_sft_steps"]):
+        raise ValueError("PKI reported history differs from pinned publisher card")
+
+
 def verified_model_source(work, role):
     """Repeat raw-byte verification immediately before any deserialization."""
     run = request(work)
@@ -169,4 +190,6 @@ def verified_model_source(work, role):
                 or history["global_step"] != spec["publisher_reported_sft_steps"]
                 or history.get("num_train_epochs") != spec["publisher_reported_sft_epochs"]):
             raise ValueError("Weak-student reported history differs from pinned publisher JSON")
+    elif label == "pki_student":
+        pki_history(path, spec)
     return path

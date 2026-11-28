@@ -77,17 +77,20 @@ def display_quality(work, report):
     # Older reports do not carry the public student's reference score.
     definition = _optional_json(Path(work) / "run.json").get("definition", {})
     mode = definition.get("student") if isinstance(definition, dict) else None
-    if mode in ("public", "weak") \
+    if mode in ("public", "weak", "pki") \
             and report.get("publisher_student_r2") is None:
         models = _optional_json(root / "models.lock.json").get("models", {})
         public = models.get(student_label(mode), {}) if isinstance(models, dict) else {}
         reference = public.get("publisher_reported_validation_rouge2") if isinstance(public, dict) else None
         if reference is not None:
             label = ("Publisher public-student R2 (reference)" if mode == "public" else
-                     "Publisher weak-student R2 (reference; unmatched evaluation protocol)")
+                     f"Publisher {mode}-student R2 (reference; unmatched evaluation protocol)")
             message(f"  {label}: {_text(reference)}")
             if mode == "weak":
                 message(f"  Publisher weak-student validation count (reference): "
                         f"{public.get('publisher_reported_validation_count', 'unknown')}; "
-                        "our full greedy validation still uses 11,332 examples.")
+                         "our full greedy validation still uses 11,332 examples.")
+            elif mode == "pki":
+                message("  Publisher pki-student evaluation coverage/decoding and original checkpoint lineage "
+                        "are not verified; our full greedy validation uses 11,332 examples.")
     message(f"  Saved quality report: {root / 'reports/quality/report.json'}")

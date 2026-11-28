@@ -9,6 +9,8 @@ from .common import (PROFILE, atomic_json, cached, check_space, identity, pair_r
 from .data import load as load_data, tokenizer as load_tokenizer
 from gridlib.policy import PROTOCOL
 from .sources import import_history
+from sftlib.t5_contract import (CLASSIC_PROFILE, expected_profile as role_profile,
+                                output_scaling_probe, validate_model)
 
 
 def inventory(model):
@@ -36,7 +38,7 @@ def config_observation(model):
             for key in ("tie_word_embeddings", "scale_decoder_outputs")}
 
 
-def load_model(path, device, precision="float32", reference=False):
+def load_model(path, device, precision="float32", reference=False, expected_profile=PROFILE):
     import torch
     from transformers import AutoConfig, AutoModelForSeq2SeqLM
     cfg = AutoConfig.from_pretrained(path, local_files_only=True, trust_remote_code=False)
@@ -60,8 +62,15 @@ def load_model(path, device, precision="float32", reference=False):
         model.to(torch.bfloat16)
         model.requires_grad_(False)
     model.eval()
-    if inventory(model)["scale_decoder_outputs"]:
+    if expected_profile == CLASSIC_PROFILE:
+        validate_model(model, expected_profile)
+    elif expected_profile != PROFILE:
+        raise ValueError("Unknown external model profile")
+    elif inventory(model)["scale_decoder_outputs"]:
         raise ValueError("LM-adapted external workflow requires unscaled decoder logits; do not edit this away")
+    declared = getattr(model.config, "external_pair_profile", None)
+    if declared is not None and declared != expected_profile:
+        raise ValueError("Native model profile differs from the expected role")
     if (model.config.vocab_size != 32128 or model.config.decoder_start_token_id != 0
             or model.config.pad_token_id != 0 or model.config.eos_token_id != 1):
         raise ValueError("Unexpected T5 vocabulary/start token")
@@ -109,7 +118,8 @@ def greedy(model, tokenizer, inputs, bf16=False):
     return ids[:, 1:]
 
 
-def tensors_and_gradients(model, tokenizer, rows, device, gradient=True, fixed=None, bf16=False):
+def tensors_and_gradients(model, tokenizer, rows, device, gradient=True, fixed=None, bf16=False,
+                          scaling_observation=None):
     import torch
     import torch.nn.functional as F
     from contextlib import nullcontext
@@ -128,7 +138,12 @@ def tensors_and_gradients(model, tokenizer, rows, device, gradient=True, fixed=N
     with context:
         for name, target in (("reference_logits", labels), ("on_policy_logits", on_labels)):
             with torch.no_grad():
-                logits = outputs(model, inputs, target)
+                probe = (output_scaling_probe(model, CLASSIC_PROFILE)
+                         if scaling_observation is not None and name == "reference_logits" else nullcontext())
+                with probe as observation:
+                    logits = outputs(model, inputs, target)
+                if observation is not None:
+                    scaling_observation.update(observation)
                 if not torch.isfinite(logits).all():
                     raise FloatingPointError("Nonfinite probability probe")
                 result[name] = logits.cpu().contiguous()
@@ -205,7 +220,10 @@ def export(work, role):
     device, info = runtime(work, gpu=True)
     source_path = verified_model_source(work, role)
     canonical_tokenizer = load_tokenizer(student_source(work))
-    model = load_model(source_path, device)
+    mode = request(work)["definition"]["student"]
+    profile = role_profile(mode, role)
+    model = load_model(source_path, device, expected_profile=profile)
+    scaling_evidence = {"source": {}, "reloaded": {}} if profile == CLASSIC_PROFILE else None
     config_observations = {"source_loaded": config_observation(model)}
     before_inventory = inventory(model)
     rows = probe_rows(work)
@@ -218,14 +236,15 @@ def export(work, role):
             raise ValueError("Restored student parameterization/aliases/scaling changed in native runtime")
         reference = load_file(legacy / "probe.safetensors")
     before = tensors_and_gradients(model, canonical_tokenizer, rows, device, gradient=role == "student",
-                                    fixed=reference)
+                                    fixed=reference,
+                                    scaling_observation=scaling_evidence["source"] if scaling_evidence is not None else None)
     comparison = compare(before, reference) if reference is not None else {"native_source": True}
     # Separately generate rather than merely reusing the legacy trajectories.
     if reference is not None:
         inputs, _ = make_inputs(model, canonical_tokenizer, rows, device)
         if not torch.equal(greedy(model, canonical_tokenizer, inputs).cpu(), reference["generated"]):
             raise ValueError("Cross-version greedy student trajectories changed")
-    model.config.external_pair_profile = PROFILE
+    model.config.external_pair_profile = profile
     model.config.use_cache = True
     if role == "teacher":
         model.requires_grad_(False)
@@ -262,25 +281,27 @@ def export(work, role):
     saved_inventory = inventory(model)
     del model
     torch.cuda.empty_cache()
-    reloaded = load_model(scratch, device, precision="float32" if role == "student" else "bfloat16")
+    reloaded = load_model(scratch, device, precision="float32" if role == "student" else "bfloat16",
+                          expected_profile=profile)
     config_observations["reloaded"] = config_observation(reloaded)
     after_inventory = inventory(reloaded)
     if saved_inventory != after_inventory:
         raise ValueError("Native serialization changed parameter aliases, dimensions or scaling")
     after = tensors_and_gradients(reloaded, canonical_tokenizer, rows, device, gradient=role == "student",
-                                  fixed=target_probe, bf16=role == "teacher")
+                                  fixed=target_probe, bf16=role == "teacher",
+                                  scaling_observation=scaling_evidence["reloaded"] if scaling_evidence is not None else None)
     parity = compare(after, target_probe)
     inputs, _ = make_inputs(reloaded, canonical_tokenizer, rows, device)
     if not torch.equal(greedy(reloaded, canonical_tokenizer, inputs, bf16=role == "teacher").cpu(),
                        target_probe["generated"]):
         raise ValueError("Same-precision export/reload generation changed")
     save_file({k: v for k, v in after.items() if not k.startswith("gradient.")}, scratch / "probe.safetensors")
-    mode = request(work)["definition"]["student"]
-    locked = read_json(Path(work) / "models.lock.json") if mode == "weak" else None
+    locked = read_json(Path(work) / "models.lock.json") if mode in ("weak", "pki") else None
     atomic_json(scratch / "provenance.json", {
         "role": role, "source": str(source_path), "source_complete_sha256": sha256(source_path / "COMPLETE.json"),
         "local_sft_updates": 0, **import_history(mode, role, locked),
-        "profile": PROFILE, "runtime": info, "inventory": after_inventory,
+        "profile": profile, "runtime": info, "inventory": after_inventory,
+        **({"output_scaling": scaling_evidence} if scaling_evidence is not None else {}),
         "config_observations": config_observations,
         "probe_generation_precision": "bfloat16" if role == "teacher" else "float32",
         "migration": comparison, "reload_parity": parity, "fp32_bf16_drift": drift,

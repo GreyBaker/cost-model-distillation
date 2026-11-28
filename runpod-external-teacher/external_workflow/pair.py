@@ -11,6 +11,8 @@ from .common import (PAIR_KIND, PROFILE, ROOT, atomic_json, code, digest, enviro
 from gridlib.policy import PROTOCOL
 from . import quality_policy
 from .sources import STUDENT_MODES, import_history, student_label
+from sftlib.t5_contract import (CLASSIC_PROFILE, expected_profile, validate_config,
+                                validate_inventory, validate_scaling_evidence)
 
 
 def expected_artifacts(definition, quality_overridden=False, legacy_smoke=False):
@@ -86,13 +88,15 @@ def inspect(root, full=True, check_runtime=True, *, _candidate=None):
             raise ValueError("Imported model identity changed")
         model_dir = owned(root, expected[role])
         cfg = read_json(model_dir / "config.json")
-        if cfg.get("external_pair_profile") != PROFILE or cfg.get("scale_decoder_outputs") is not False:
+        profile = expected_profile(definition["student"], role)
+        if cfg.get("external_pair_profile") != profile:
             raise ValueError("Native model profile/logit scaling changed")
+        validate_config(cfg, profile)
         if (cfg.get("vocab_size") != 32128 or cfg.get("decoder_start_token_id") != 0
                 or cfg.get("pad_token_id") != 0 or cfg.get("eos_token_id") != 1):
             raise ValueError("External model dimensions/special IDs changed")
         provenance = read_json(model_dir / "provenance.json")
-        if (provenance.get("local_sft_updates") != 0 or provenance.get("profile") != PROFILE
+        if (provenance.get("local_sft_updates") != 0 or provenance.get("profile") != profile
                 or provenance.get("runtime") != pair["runtime"]):
             raise ValueError("External source provenance/runtime changed")
         history = import_history(definition["student"], role, locked)
@@ -100,12 +104,22 @@ def inspect(root, full=True, check_runtime=True, *, _candidate=None):
             raise ValueError("External import history must not masquerade as locally measured SFT")
         inv = provenance.get("inventory", {})
         parity = provenance.get("reload_parity", {})
-        if (inv.get("scale_decoder_outputs") is not False or not inv.get("shapes")
+        if (inv.get("scale_decoder_outputs") is not (profile == CLASSIC_PROFILE) or not inv.get("shapes")
                 or type(inv.get("unique_parameters")) is not int or inv["unique_parameters"] < 1
                 or "parameter_aliases" not in inv or "storage_aliases" not in inv
                 or parity.get("rtol") != 1e-4 or parity.get("atol") != 1e-4
                 or not math.isfinite(parity.get("max_abs_error", float("nan")))):
             raise ValueError("Missing model alias/scaling/probability-reload evidence")
+        if profile == CLASSIC_PROFILE:
+            validate_inventory(inv, cfg, profile)
+            validate_scaling_evidence(provenance.get("output_scaling"), cfg)
+            observations = provenance.get("config_observations", {})
+            for stage in ("source_loaded", "before_save", "reloaded"):
+                observation = observations.get(stage, {})
+                validate_config({**observation, "d_model": cfg["d_model"]}, profile)
+                if ("tie_word_embeddings" not in observation
+                        or observation.get("scale_decoder_outputs") is not True):
+                    raise ValueError("Missing classic T5 config-preservation observation")
         if role == "teacher" and not provenance.get("fp32_bf16_drift"):
             raise ValueError("Missing teacher probability-drift report")
         origin_sha = (definition["restored_checkpoint_complete_sha256"] if role == "student" and

@@ -107,6 +107,8 @@ def build(student="restored"):
         stages += ["download_and_verify_locked_public_student_sources"]
     if student == "weak":
         stages += ["download_and_verify_locked_weak_student_sources"]
+    if student == "pki":
+        stages += ["download_and_verify_locked_pki_student_sources"]
     stages += [
         "audit_native_tensor_aliases_scaling_and_loading_diagnostics",
         "audit_token_ids_normalization_and_data_tokenization",
@@ -132,7 +134,8 @@ def build(student="restored"):
         "kind": "restored_local_sft", "source": scheme["storage"]["restored_student_source"],
         "pin": "verify the complete copied role, original run, checkpoint/export/data/evaluation hashes",
     }
-    command = "external_teacher.py --student weak run" if student == "weak" else "external_teacher.py run"
+    command = (f"external_teacher.py --student {student} run" if student in ("weak", "pki")
+               else "external_teacher.py run")
     return {
         "status": "implemented_gpu_validation_required",
         "operation": "read-only plan; no downloads, ML imports, CUDA, training, setup or writes",

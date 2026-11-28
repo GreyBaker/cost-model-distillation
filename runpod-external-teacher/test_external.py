@@ -23,6 +23,7 @@ from external_workflow.sources import import_history, lock_path, student_label
 from external_workflow import data as external_data, evaluation, smoke
 from gridlib import inputs, policy
 from sftlib import modeling
+from sftlib.t5_contract import CLASSIC_PROFILE, TIED_NAMES, expected_profile
 from sftlib.core import atomic_json, read_json, sha256, tree_manifest
 
 RUNTIME = {"environment": {"python": "fake", "platform": "fake", "packages": {"transformers": "5.20.2"}},
@@ -55,6 +56,9 @@ def fixture(work, mode="public", full_rows=True, thresholds=None, legacy_smoke=F
             if label == "weak_student" and entry["path"] == "trainer_state.json":
                 payload = json.dumps({"global_step": source["publisher_reported_sft_steps"],
                                       "num_train_epochs": source["publisher_reported_sft_epochs"]}).encode()
+            elif label == "pki_student" and entry["path"] == "README.md":
+                payload = (f"| 1.9912 | {source['publisher_reported_sft_epochs']} | "
+                           f"{source['publisher_reported_sft_steps']} | 2.0479 |\n").encode()
             entry["bytes"] = len(payload)
             if "sha256" in entry:
                 entry["sha256"] = hashlib.sha256(payload).hexdigest()
@@ -104,16 +108,31 @@ def fixture(work, mode="public", full_rows=True, thresholds=None, legacy_smoke=F
                       "tokenizer_report_sha256": hashes["tokenizers"]},
         "train/data.arrow": b"tiny", "validation/data.arrow": b"tiny"})
     for role in ("student", "teacher"):
+        profile = expected_profile(mode, role)
+        classic = profile == CLASSIC_PROFILE
+        role_inventory = ({"scale_decoder_outputs": True, "shapes": {"shared.weight": [32128, 4]},
+                           "unique_parameters": 128512, "parameter_aliases": [TIED_NAMES],
+                           "storage_aliases": [TIED_NAMES]} if classic else inv)
+        evidence = {}
+        if classic:
+            observation = {"tie_word_embeddings": True, "scale_decoder_outputs": True}
+            scaling = {"factor": 0.5, "d_model": 4, "calls": 1,
+                       "rtol": 1e-5, "atol": 1e-6, "max_abs_error": 0.}
+            evidence = {"output_scaling": {"source": scaling, "reloaded": scaling},
+                        "config_observations": {"source_loaded": observation, "before_save": observation,
+                                                "reloaded": {**observation, "tie_word_embeddings": False}}}
         origin = (definition["restored_checkpoint_complete_sha256"] if role == "student" and mode == "restored"
                   else hashes[student_label(mode) + "_source" if role == "student" else "teacher_source"])
         hashes[role] = artifact(root, names[role], pair.stage_identity(definition, "model", role=role), {
-            "config.json": {"external_pair_profile": common.PROFILE, "scale_decoder_outputs": False,
+            "config.json": {"external_pair_profile": profile, "scale_decoder_outputs": classic,
+                            **({"d_model": 4, "tie_word_embeddings": True} if classic else {}),
                             "vocab_size": 32128, "decoder_start_token_id": 0,
                             "pad_token_id": 0, "eos_token_id": 1},
             "model.safetensors": b"tiny fp weights",
-            "provenance.json": {"local_sft_updates": 0, "profile": common.PROFILE, "runtime": RUNTIME,
-                                **import_history(mode, role, locked),
-                                "source_complete_sha256": origin, "inventory": inv, "reload_parity": parity,
+            "provenance.json": {"local_sft_updates": 0, "profile": profile, "runtime": RUNTIME,
+                                 **import_history(mode, role, locked),
+                                 "source_complete_sha256": origin, "inventory": role_inventory, "reload_parity": parity,
+                                 **evidence,
                                 "migration": parity, "fp32_bf16_drift": {"mean_forward_kl": 0.001}}},
             role=role, precision="float32" if role == "student" else "bfloat16")
         score = 10. if role == "student" else 21.
@@ -177,7 +196,7 @@ class PairTests(unittest.TestCase):
             self.assertTrue(list((grid / "code_migrations").glob("*.json")))
 
     def test_honest_external_pair_and_grid_adapter_accept_without_sft_optimizer_state(self):
-        for mode in ("public", "restored", "weak"):
+        for mode in ("public", "restored", "weak", "pki"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as d:
                 root, manifest = fixture(Path(d), mode)
                 before = tree_manifest(root)
@@ -484,6 +503,9 @@ class ModelContractTests(unittest.TestCase):
     def test_weak_student_export_preserves_binary_source_and_honest_history(self):
         self._check_student_export("weak")
 
+    def test_pki_export_records_native_scaling_proof_and_preserves_tied_source(self):
+        self._check_student_export("pki")
+
     def _check_student_export(self, mode):
         class Model:
             def __init__(self):
@@ -498,8 +520,9 @@ class ModelContractTests(unittest.TestCase):
                 return [SimpleNamespace(numel=lambda: 1, element_size=lambda: 4)]
             def save_pretrained(self, path, **kwargs):
                 atomic_json(path / "config.json", {"external_pair_profile": self.config.external_pair_profile,
-                                                  "scale_decoder_outputs": self.config.scale_decoder_outputs,
-                                                  "tie_word_embeddings": self.config.tie_word_embeddings})
+                                                   "scale_decoder_outputs": self.config.scale_decoder_outputs,
+                                                   **({"d_model": self.config.d_model} if hasattr(self.config, "d_model") else {}),
+                                                   "tie_word_embeddings": self.config.tie_word_embeddings})
                 (path / "model.safetensors").write_bytes(b"tiny weights")
         class IDs:
             def cpu(self):
@@ -508,6 +531,11 @@ class ModelContractTests(unittest.TestCase):
         tensors = {"generated": ids}
         inv = {"parameter_aliases": [], "storage_aliases": [], "unique_parameters": 1,
                "shapes": {"head": [1]}, "scale_decoder_outputs": False}
+        classic = mode == "pki"
+        if classic:
+            inv = {"parameter_aliases": [TIED_NAMES], "storage_aliases": [TIED_NAMES],
+                   "unique_parameters": 128512, "shapes": {"shared.weight": [32128, 4]},
+                   "scale_decoder_outputs": True}
         with tempfile.TemporaryDirectory() as d:
             work = Path(d)
             atomic_json(work / "run.json", {"definition": {"student": mode}})
@@ -515,9 +543,10 @@ class ModelContractTests(unittest.TestCase):
             atomic_json(work / "models.lock.json", locked)
             source = work / "pair/sources" / student_label(mode)
             atomic_json(source / "COMPLETE.json", {"source": "fake locked source"})
-            source_tied_flag = mode == "public"
+            source_tied_flag = mode in ("public", "pki")
             atomic_json(source / "config.json", {"tie_word_embeddings": source_tied_flag,
-                                                 "scale_decoder_outputs": False})
+                                                 "scale_decoder_outputs": classic,
+                                                 **({"d_model": 4} if classic else {})})
             if mode == "weak":
                 (source / "pytorch_model.bin").write_bytes(b"fake immutable pinned binary")
             before = tree_manifest(source)
@@ -535,6 +564,10 @@ class ModelContractTests(unittest.TestCase):
             probe_flags = []
             def probe(model, *args, **kwargs):
                 probe_flags.append(model.config.tie_word_embeddings)
+                if classic:
+                    self.assertIsInstance(kwargs["scaling_observation"], dict)
+                    kwargs["scaling_observation"].update(
+                        factor=0.5, d_model=4, calls=1, rtol=1e-5, atol=1e-6, max_abs_error=0.)
                 return tensors
             with patch.dict("sys.modules", {"torch": SimpleNamespace(cuda=SimpleNamespace(empty_cache=lambda: None),
                                                                    equal=lambda a, b: a is b),
@@ -566,12 +599,20 @@ class ModelContractTests(unittest.TestCase):
                 for path, manifest in incomplete.items():
                     self.assertEqual(tree_manifest(path), manifest)
             self.assertEqual(load.call_count, 2)
+            self.assertTrue(all(call.kwargs["expected_profile"] == expected_profile(mode, "student")
+                                for call in load.call_args_list))
             self.assertEqual(probe_flags, [source_tied_flag, False])
             exported = work / "pair/models/student_fp32"
             common.verify(exported, common.identity(work, "model", role="student"))
             provenance = read_json(exported / "provenance.json")
             self.assertEqual(provenance["origin"], "external-public-sft")
             self.assertEqual(provenance["local_sft_updates"], 0)
+            self.assertEqual(provenance["profile"], expected_profile(mode, "student"))
+            if classic:
+                self.assertEqual(set(provenance["output_scaling"]), {"source", "reloaded"})
+                self.assertEqual(provenance["output_scaling"]["source"]["factor"], 0.5)
+                self.assertEqual(provenance["output_scaling"]["reloaded"]["factor"], 0.5)
+                self.assertTrue(read_json(exported / "config.json")["scale_decoder_outputs"])
             for key, value in import_history(mode, "student", locked).items():
                 self.assertEqual(provenance[key], value)
             self.assertEqual(read_json(exported / "config.json")["tie_word_embeddings"], source_tied_flag)
@@ -700,6 +741,12 @@ class EvidenceTests(unittest.TestCase):
 
 class EvaluationTests(unittest.TestCase):
     def test_worker_uses_bf16_full_reference_coverage_and_publishes_only_after_success(self):
+        self._check_validation("public")
+
+    def test_pki_validation_forwards_classic_profile_not_legacy_unscaled_default(self):
+        self._check_validation("pki")
+
+    def _check_validation(self, mode):
         class Table(list):
             def __getitem__(self, index):
                 return [row[index] for row in self] if isinstance(index, str) else super().__getitem__(index)
@@ -719,7 +766,7 @@ class EvaluationTests(unittest.TestCase):
         fake_rouge = SimpleNamespace(rouge_scorer=SimpleNamespace(RougeScorer=lambda *a, **k: scorer))
         with tempfile.TemporaryDirectory() as d:
             work = Path(d)
-            atomic_json(work / "run.json", {"definition": {"student": "public"}})
+            atomic_json(work / "run.json", {"definition": {"student": mode}})
             atomic_json(work / "pair/models/student_fp32/COMPLETE.json", {"tiny": "model"})
             atomic_json(work / "pair/student/prepared/COMPLETE.json", {"tiny": "data"})
             with patch.dict("sys.modules", {"torch": SimpleNamespace(
@@ -733,6 +780,7 @@ class EvaluationTests(unittest.TestCase):
                     patch("sftlib.modeling.generate", side_effect=lambda model, tok, rows, cap: Generated(rows)):
                 evaluation.evaluate(work, "student", 2)
                 self.assertEqual(model.call_args.kwargs["precision"], "bfloat16")
+                self.assertEqual(model.call_args.kwargs["expected_profile"], expected_profile(mode, "student"))
             final = work / "pair/validation/student"
             common.verify(final)
             predictions = [json.loads(line) for line in (final / "predictions.jsonl").read_text().splitlines()]

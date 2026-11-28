@@ -6,11 +6,12 @@ import math
 import time
 
 from .common import (atomic_json, cached, digest, identity, pair_root, publish, read_json,
-                     runtime, sha256, temporary, verify)
+                     request, runtime, sha256, temporary, verify)
 from .data import load as load_data, tokenizer as load_tokenizer
 from .models import load_model
 from sftlib.console import progress
 from gridlib.policy import PROTOCOL, VALIDATION_N
+from sftlib.t5_contract import expected_profile
 
 
 def model_path(work, role):
@@ -33,7 +34,8 @@ def evaluate(work, role, batch_size):
     if type(batch_size) is not int or batch_size < 1:
         raise ValueError("Positive validation batch required")
     device, info = runtime(work, gpu=True)
-    model = load_model(model_dir, device, precision="bfloat16")
+    profile = expected_profile(request(work)["definition"]["student"], role)
+    model = load_model(model_dir, device, precision="bfloat16", expected_profile=profile)
     tok = load_tokenizer(model_dir)
     dataset = load_data(work)["validation"]
     if len(dataset) != VALIDATION_N or len(set(map(str, dataset["id"]))) != VALIDATION_N:

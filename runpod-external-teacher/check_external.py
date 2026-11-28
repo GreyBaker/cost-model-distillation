@@ -47,6 +47,7 @@ def main(argv=None):
             elif args.model_config:
                 suite = unittest.TestSuite([
                     unittest.defaultTestLoader.loadTestsFromName("test_model_config"),
+                    unittest.defaultTestLoader.loadTestsFromName("test_classic_t5"),
                     unittest.defaultTestLoader.loadTestsFromName("test_external.ModelContractTests"),
                 ])
             else:

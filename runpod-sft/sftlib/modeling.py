@@ -3,6 +3,8 @@ from __future__ import annotations
 import os
 import warnings
 
+from .t5_contract import PROFILES, validate_config, validate_model
+
 
 def cuda_device(value, for_training=True):
     import torch
@@ -30,10 +32,9 @@ def load(path, device, trainable, value):
     profile = getattr(model_config, "external_pair_profile", None)
     if profile is not None:
         from importlib.metadata import version
-        if profile != "native-t5-5.20.2-v1" or version("transformers") != "5.20.2":
+        if profile not in PROFILES or version("transformers") != "5.20.2":
             raise ValueError("Imported T5 artifacts require their isolated native Transformers 5.20.2 runtime")
-        if getattr(model_config, "scale_decoder_outputs", None) is not False:
-            raise ValueError("Imported teacher/student decoder scaling changed")
+        validate_config(model_config, profile)
         if (model_config.vocab_size != 32128 or model_config.decoder_start_token_id != 0
                 or model_config.pad_token_id != 0 or model_config.eos_token_id != 1):
             raise ValueError("Imported T5 vocabulary/special-token semantics changed")
@@ -47,6 +48,8 @@ def load(path, device, trainable, value):
         path, config=model_config, **precision,
         device_map={"": str(device)}, low_cpu_mem_usage=True, weights_only=True, attn_implementation="eager",
         local_files_only=True, trust_remote_code=False)
+    if profile is not None:
+        validate_model(model, profile)
     if trainable:
         model.train()
         model.config.use_cache = False
