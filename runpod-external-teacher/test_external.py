@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import external_teacher
 from external_workflow import acquire, common, controller, pair
 from external_workflow import models
+from external_workflow.sources import import_history, lock_path, student_label
 from external_workflow import data as external_data, evaluation, smoke
 from gridlib import inputs, policy
 from sftlib import modeling
@@ -45,12 +46,15 @@ def artifact(root, relative, expected, files, **metadata):
 def fixture(work, mode="public", full_rows=True, thresholds=None, legacy_smoke=False):
     root = work / "pair"
     root.mkdir(parents=True)
-    locked = read_json(common.ROOT / "models.lock.json")
+    locked = read_json(lock_path(mode, common.ROOT))
     payloads = {}
     for label, source in [*locked["models"].items(), ("xsum", locked["evaluation_data"])]:
         payloads[label] = {}
         for entry in source["files"]:
             payload = f"tiny {label} {entry['path']}".encode()
+            if label == "weak_student" and entry["path"] == "trainer_state.json":
+                payload = json.dumps({"global_step": source["publisher_reported_sft_steps"],
+                                      "num_train_epochs": source["publisher_reported_sft_epochs"]}).encode()
             entry["bytes"] = len(payload)
             if "sha256" in entry:
                 entry["sha256"] = hashlib.sha256(payload).hexdigest()
@@ -58,6 +62,7 @@ def fixture(work, mode="public", full_rows=True, thresholds=None, legacy_smoke=F
                 entry["git_blob_sha1"] = hashlib.sha1(f"blob {len(payload)}\0".encode() + payload).hexdigest()
             payloads[label][entry["path"]] = payload
     atomic_json(root / "models.lock.json", locked)
+    atomic_json(work / "models.lock.json", locked)
     definition = {"student": mode, "models_lock_sha256": sha256(root / "models.lock.json"),
                   "restored_checkpoint_complete_sha256": "e" * 64 if mode == "restored" else None,
                   "thresholds": thresholds or {"teacher_r2": 20., "advantage": 1., "ci_lower": 0.},
@@ -66,7 +71,8 @@ def fixture(work, mode="public", full_rows=True, thresholds=None, legacy_smoke=F
     atomic_json(work / "native_runtime.json", RUNTIME)
     hashes = {}
     names = pair.expected_artifacts(definition, legacy_smoke=legacy_smoke)
-    for label in (["teacher", "xsum", "public_student"] if mode == "public" else ["teacher", "xsum"]):
+    label = student_label(mode)
+    for label in ["teacher", "xsum"] + ([label] if label is not None else []):
         spec = locked["evaluation_data"] if label == "xsum" else locked["models"][label]
         name = label + "_source"
         hashes[name] = artifact(root, names[name], pair.stage_identity(definition, "source", label=label, source=spec),
@@ -99,18 +105,14 @@ def fixture(work, mode="public", full_rows=True, thresholds=None, legacy_smoke=F
         "train/data.arrow": b"tiny", "validation/data.arrow": b"tiny"})
     for role in ("student", "teacher"):
         origin = (definition["restored_checkpoint_complete_sha256"] if role == "student" and mode == "restored"
-                  else hashes["public_student_source" if role == "student" else "teacher_source"])
+                  else hashes[student_label(mode) + "_source" if role == "student" else "teacher_source"])
         hashes[role] = artifact(root, names[role], pair.stage_identity(definition, "model", role=role), {
             "config.json": {"external_pair_profile": common.PROFILE, "scale_decoder_outputs": False,
                             "vocab_size": 32128, "decoder_start_token_id": 0,
                             "pad_token_id": 0, "eos_token_id": 1},
             "model.safetensors": b"tiny fp weights",
             "provenance.json": {"local_sft_updates": 0, "profile": common.PROFILE, "runtime": RUNTIME,
-                                "origin": "restored-local-sft" if role == "student" and mode == "restored"
-                                          else "external-public-sft",
-                                "historical_steps": 100000 if role == "student" else 8000,
-                                "historical_steps_status": "verified-local-completion" if role == "student"
-                                                          and mode == "restored" else "publisher-reported",
+                                **import_history(mode, role, locked),
                                 "source_complete_sha256": origin, "inventory": inv, "reload_parity": parity,
                                 "migration": parity, "fp32_bf16_drift": {"mean_forward_kl": 0.001}}},
             role=role, precision="float32" if role == "student" else "bfloat16")
@@ -175,7 +177,7 @@ class PairTests(unittest.TestCase):
             self.assertTrue(list((grid / "code_migrations").glob("*.json")))
 
     def test_honest_external_pair_and_grid_adapter_accept_without_sft_optimizer_state(self):
-        for mode in ("public", "restored"):
+        for mode in ("public", "restored", "weak"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as d:
                 root, manifest = fixture(Path(d), mode)
                 before = tree_manifest(root)
@@ -274,9 +276,9 @@ class DownloadTests(unittest.TestCase):
 
 class ControllerTests(unittest.TestCase):
     def execute(self, root, accept_pair=False, accept_grid=False, quality=True, pause_grid=False, oom=False,
-                grid_name="grid"):
+                grid_name="grid", mode="public"):
         work, grid = root / "work", root / grid_name
-        args = SimpleNamespace(pod_disk=root, work_dir=work, grid_work=grid, student="public", restored_root=None,
+        args = SimpleNamespace(pod_disk=root, work_dir=work, grid_work=grid, student=mode, restored_root=None,
             reference_python=None, min_teacher_r2=20., min_advantage=1., min_ci_lower=0.,
             minimum_free_gib=0., settings=common.REPO / "runpod-gkd/settings.json",
             accept_pair=accept_pair, accept_grid_estimate=accept_grid)
@@ -477,6 +479,12 @@ class ModelContractTests(unittest.TestCase):
                 models.load_model(Path("public"), "cuda")
 
     def test_public_student_export_has_real_file_hashes_and_no_fake_sft_state(self):
+        self._check_student_export("public")
+
+    def test_weak_student_export_preserves_binary_source_and_honest_history(self):
+        self._check_student_export("weak")
+
+    def _check_student_export(self, mode):
         class Model:
             def __init__(self):
                 self.config = SimpleNamespace(use_cache=False, tie_word_embeddings=True, scale_decoder_outputs=False)
@@ -502,10 +510,16 @@ class ModelContractTests(unittest.TestCase):
                "shapes": {"head": [1]}, "scale_decoder_outputs": False}
         with tempfile.TemporaryDirectory() as d:
             work = Path(d)
-            atomic_json(work / "run.json", {"definition": {"student": "public"}})
-            source = work / "pair/sources/public_student"
+            atomic_json(work / "run.json", {"definition": {"student": mode}})
+            locked = read_json(lock_path(mode))
+            atomic_json(work / "models.lock.json", locked)
+            source = work / "pair/sources" / student_label(mode)
             atomic_json(source / "COMPLETE.json", {"source": "fake locked source"})
-            atomic_json(source / "config.json", {"tie_word_embeddings": True, "scale_decoder_outputs": False})
+            source_tied_flag = mode == "public"
+            atomic_json(source / "config.json", {"tie_word_embeddings": source_tied_flag,
+                                                 "scale_decoder_outputs": False})
+            if mode == "weak":
+                (source / "pytorch_model.bin").write_bytes(b"fake immutable pinned binary")
             before = tree_manifest(source)
             tokenizer = SimpleNamespace(save_pretrained=lambda p: (p / "tokenizer.json").write_text("{}"))
             fake_safetensors = SimpleNamespace(load_file=lambda p: {}, save_file=lambda x, p: p.write_bytes(b"probe"))
@@ -552,16 +566,17 @@ class ModelContractTests(unittest.TestCase):
                 for path, manifest in incomplete.items():
                     self.assertEqual(tree_manifest(path), manifest)
             self.assertEqual(load.call_count, 2)
-            self.assertEqual(probe_flags, [True, False])
+            self.assertEqual(probe_flags, [source_tied_flag, False])
             exported = work / "pair/models/student_fp32"
             common.verify(exported, common.identity(work, "model", role="student"))
             provenance = read_json(exported / "provenance.json")
             self.assertEqual(provenance["origin"], "external-public-sft")
             self.assertEqual(provenance["local_sft_updates"], 0)
-            self.assertEqual(provenance["historical_steps_status"], "publisher-reported")
-            self.assertTrue(read_json(exported / "config.json")["tie_word_embeddings"])
-            self.assertTrue(provenance["config_observations"]["source_loaded"]["tie_word_embeddings"])
-            self.assertTrue(provenance["config_observations"]["before_save"]["tie_word_embeddings"])
+            for key, value in import_history(mode, "student", locked).items():
+                self.assertEqual(provenance[key], value)
+            self.assertEqual(read_json(exported / "config.json")["tie_word_embeddings"], source_tied_flag)
+            self.assertEqual(provenance["config_observations"]["source_loaded"]["tie_word_embeddings"], source_tied_flag)
+            self.assertEqual(provenance["config_observations"]["before_save"]["tie_word_embeddings"], source_tied_flag)
             self.assertFalse(provenance["config_observations"]["reloaded"]["tie_word_embeddings"])
             self.assertNotIn("config_normalization", provenance)
             self.assertFalse((exported / "training_state.pt").exists())

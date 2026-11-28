@@ -12,6 +12,7 @@ import urllib.request
 from .common import (ROOT, atomic_json, cached, check_space, identity, owned, pair_root,
                      publish, read_json, request, sha256, temporary, verify)
 from sftlib.console import progress
+from .sources import student_label
 
 
 def matches(path, item):
@@ -84,8 +85,9 @@ def acquire(work):
     run = request(work)
     locked = read_json(Path(work) / "models.lock.json")
     names = ["teacher", "xsum"]
-    if run["definition"]["student"] == "public":
-        names += ["public_student"]
+    label = student_label(run["definition"]["student"])
+    if label is not None:
+        names.append(label)
     for label in names:
         spec = locked["evaluation_data"] if label == "xsum" else locked["models"][label]
         expected = identity(work, "source", label=label, source=spec)
@@ -134,8 +136,9 @@ def acquire(work):
 
 
 def student_source(work):
-    if request(work)["definition"]["student"] == "public":
-        return source(work, "public_student")
+    label = student_label(request(work)["definition"]["student"])
+    if label is not None:
+        return source(work, label)
     return Path(read_json(pair_root(work) / "reports/restored_source/source.json")["fp32_checkpoint"])
 
 
@@ -150,10 +153,20 @@ def verified_model_source(work, role):
         if sha256(path / "COMPLETE.json") != run["definition"]["restored_checkpoint_complete_sha256"]:
             raise ValueError("Restored student changed since experiment creation")
         return path
-    label = "teacher" if role == "teacher" else "public_student"
+    label = "teacher" if role == "teacher" else student_label(run["definition"]["student"])
     spec = read_json(Path(work) / "models.lock.json")["models"][label]
     path = source(work, label)
     verify(path, identity(work, "source", label=label, source=spec))
     if any(not matches(owned(path, entry["path"]), entry) for entry in spec["files"]):
         raise ValueError("Public source bytes differ from locked release")
+    if label == "weak_student":
+        # Publisher JSON is evidence of history, never recoverable optimizer/RNG
+        # state. Read only after verifying the pinned bytes, before model loading.
+        if spec.get("publisher_reported_sft_steps_source") != "trainer_state.json:global_step":
+            raise ValueError("Weak-student historical step evidence changed")
+        history = read_json(owned(path, "trainer_state.json"))
+        if (type(history.get("global_step")) is not int
+                or history["global_step"] != spec["publisher_reported_sft_steps"]
+                or history.get("num_train_epochs") != spec["publisher_reported_sft_epochs"]):
+            raise ValueError("Weak-student reported history differs from pinned publisher JSON")
     return path

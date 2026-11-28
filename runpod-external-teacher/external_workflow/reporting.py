@@ -6,6 +6,7 @@ from pathlib import Path
 
 from .common import pair_root, read_json
 from sftlib.console import message
+from .sources import student_label
 
 
 def _optional_json(path):
@@ -75,11 +76,18 @@ def display_quality(work, report):
             message(f"  {label}: {_text(report[key])}")
     # Older reports do not carry the public student's reference score.
     definition = _optional_json(Path(work) / "run.json").get("definition", {})
-    if isinstance(definition, dict) and definition.get("student") == "public" \
+    mode = definition.get("student") if isinstance(definition, dict) else None
+    if mode in ("public", "weak") \
             and report.get("publisher_student_r2") is None:
         models = _optional_json(root / "models.lock.json").get("models", {})
-        public = models.get("public_student", {}) if isinstance(models, dict) else {}
+        public = models.get(student_label(mode), {}) if isinstance(models, dict) else {}
         reference = public.get("publisher_reported_validation_rouge2") if isinstance(public, dict) else None
         if reference is not None:
-            message(f"  Publisher public-student R2 (reference): {_text(reference)}")
+            label = ("Publisher public-student R2 (reference)" if mode == "public" else
+                     "Publisher weak-student R2 (reference; unmatched evaluation protocol)")
+            message(f"  {label}: {_text(reference)}")
+            if mode == "weak":
+                message(f"  Publisher weak-student validation count (reference): "
+                        f"{public.get('publisher_reported_validation_count', 'unknown')}; "
+                        "our full greedy validation still uses 11,332 examples.")
     message(f"  Saved quality report: {root / 'reports/quality/report.json'}")

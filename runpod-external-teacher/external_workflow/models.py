@@ -8,6 +8,7 @@ from .common import (PROFILE, atomic_json, cached, check_space, identity, pair_r
                      request, runtime, sha256, temporary, verify)
 from .data import load as load_data, tokenizer as load_tokenizer
 from gridlib.policy import PROTOCOL
+from .sources import import_history
 
 
 def inventory(model):
@@ -44,6 +45,12 @@ def load_model(path, device, precision="float32", reference=False):
         raise ValueError("Only T5 encoder-decoder sources are supported")
     dtype = torch.float32 if precision == "float32" else torch.bfloat16
     options = {"torch_dtype" if reference else "dtype": dtype}
+    if (Path(path) / "pytorch_model.bin").is_file():
+        if (Path(path) / "model.safetensors").exists():
+            raise ValueError("Ambiguous safe/binary model source; no weight-format fallback")
+        # Only the pinned weak release uses this format. Keep restricted
+        # deserialization; native exports and their reloads remain safetensors.
+        options["use_safetensors"] = False
     model, info = AutoModelForSeq2SeqLM.from_pretrained(
         path, config=cfg, local_files_only=True, trust_remote_code=False, weights_only=True,
         device_map={"": str(device)}, attn_implementation="eager", output_loading_info=True, **options)
@@ -268,11 +275,11 @@ def export(work, role):
                        target_probe["generated"]):
         raise ValueError("Same-precision export/reload generation changed")
     save_file({k: v for k, v in after.items() if not k.startswith("gradient.")}, scratch / "probe.safetensors")
+    mode = request(work)["definition"]["student"]
+    locked = read_json(Path(work) / "models.lock.json") if mode == "weak" else None
     atomic_json(scratch / "provenance.json", {
         "role": role, "source": str(source_path), "source_complete_sha256": sha256(source_path / "COMPLETE.json"),
-        "origin": "restored-local-sft" if role == "student" and reference is not None else "external-public-sft",
-        "local_sft_updates": 0, "historical_steps": 100000 if role == "student" else 8000,
-        "historical_steps_status": "verified-local-completion" if reference is not None else "publisher-reported",
+        "local_sft_updates": 0, **import_history(mode, role, locked),
         "profile": PROFILE, "runtime": info, "inventory": after_inventory,
         "config_observations": config_observations,
         "probe_generation_precision": "bfloat16" if role == "teacher" else "float32",

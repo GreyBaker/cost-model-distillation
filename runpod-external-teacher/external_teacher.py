@@ -10,13 +10,16 @@ import sys
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parent
 
+from external_workflow.sources import STUDENT_MODES
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pod-disk", type=Path, default=os.environ.get("POD_DISK"))
     parser.add_argument("--work-dir", type=Path, default=Path(os.environ.get("EXTERNAL_WORK", "external-work")))
     parser.add_argument("--grid-work", type=Path, default=Path(os.environ.get("GKD_WORK", "external-grid")))
-    parser.add_argument("--student", choices=("restored", "public"), default="restored")
+    parser.add_argument("--student", choices=STUDENT_MODES, default="restored",
+                        help="Explicit initialization: restored, public T5-small, or weaker FLAN-XSum")
     parser.add_argument("--restored-root", type=Path, default=os.environ.get("RESTORED_SFT"))
     parser.add_argument("--reference-python", type=Path, default=ROOT / ".venv-reference/bin/python")
     parser.add_argument("--settings", type=Path, default=ROOT.parent / "runpod-gkd/settings.json")

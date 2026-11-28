@@ -10,6 +10,7 @@ from .common import (PAIR_KIND, PROFILE, ROOT, atomic_json, code, digest, enviro
                      owned, pair_root, read_json, request, sha256, verify)
 from gridlib.policy import PROTOCOL
 from . import quality_policy
+from .sources import STUDENT_MODES, import_history, student_label
 
 
 def expected_artifacts(definition, quality_overridden=False, legacy_smoke=False):
@@ -20,8 +21,9 @@ def expected_artifacts(definition, quality_overridden=False, legacy_smoke=False)
         "student_validation": "validation/student", "teacher_validation": "validation/teacher",
         "quality": "reports/quality",
     }
-    if definition["student"] == "public":
-        names["public_student_source"] = "sources/public_student"
+    label = student_label(definition["student"])
+    if label is not None:
+        names[label + "_source"] = "sources/" + label
     else:
         names.update(legacy_tokenizer="reports/legacy_tokenizer", legacy_probe="reports/legacy_probe",
                      restored_source="reports/restored_source")
@@ -46,7 +48,7 @@ def inspect(root, full=True, check_runtime=True, *, _candidate=None):
     definition = pair["definition"]
     if (pair.get("kind") != PAIR_KIND or pair.get("status") != "complete"
             or pair.get("protocol") != PROTOCOL or pair.get("local_sft_updates") != 0
-            or definition.get("student") not in ("restored", "public")):
+            or definition.get("student") not in STUDENT_MODES):
         raise ValueError("Incomplete/foreign external-pair schema or protocol")
     lock_path = owned(root, "models.lock.json")
     if sha256(lock_path) != pair["models_lock_sha256"] or pair["models_lock_sha256"] != definition["models_lock_sha256"]:
@@ -68,10 +70,11 @@ def inspect(root, full=True, check_runtime=True, *, _candidate=None):
         markers[name] = verify(path, full=full)
         if markers[name]["identity"]["definition_sha256"] != digest(definition):
             raise ValueError("Mixed external experiment evidence")
-    source_labels = ["teacher", "xsum"] + (["public_student"] if definition["student"] == "public" else [])
+    label = student_label(definition["student"])
+    source_labels = ["teacher", "xsum"] + ([label] if label is not None else [])
     for label in source_labels:
         spec = locked["evaluation_data"] if label == "xsum" else locked["models"][label]
-        key = label + "_source" if label != "public_student" else "public_student_source"
+        key = label + "_source"
         if markers[key]["identity"] != stage_identity(definition, "source", label=label, source=spec):
             raise ValueError("Source identity differs from frozen release lock")
         if full:
@@ -92,11 +95,8 @@ def inspect(root, full=True, check_runtime=True, *, _candidate=None):
         if (provenance.get("local_sft_updates") != 0 or provenance.get("profile") != PROFILE
                 or provenance.get("runtime") != pair["runtime"]):
             raise ValueError("External source provenance/runtime changed")
-        restored = role == "student" and definition["student"] == "restored"
-        if (provenance.get("origin") != ("restored-local-sft" if restored else "external-public-sft")
-                or provenance.get("historical_steps") != (100000 if role == "student" else 8000)
-                or provenance.get("historical_steps_status") != (
-                    "verified-local-completion" if restored else "publisher-reported")):
+        history = import_history(definition["student"], role, locked)
+        if any(key not in provenance or provenance[key] != value for key, value in history.items()):
             raise ValueError("External import history must not masquerade as locally measured SFT")
         inv = provenance.get("inventory", {})
         parity = provenance.get("reload_parity", {})
@@ -110,7 +110,8 @@ def inspect(root, full=True, check_runtime=True, *, _candidate=None):
             raise ValueError("Missing teacher probability-drift report")
         origin_sha = (definition["restored_checkpoint_complete_sha256"] if role == "student" and
                       definition["student"] == "restored" else pair["artifacts"][
-                          "public_student_source" if role == "student" else "teacher_source"]["complete_sha256"])
+                           student_label(definition["student"]) + "_source" if role == "student"
+                           else "teacher_source"]["complete_sha256"])
         if provenance.get("source_complete_sha256") != origin_sha:
             raise ValueError("Imported model no longer refers to its verified source")
         if (markers[role].get("role") != role

@@ -14,6 +14,7 @@ from sftlib.console import message, run_logged
 from sftlib.core import CONFIGS, configure_local_storage
 from sftlib.sequence import ChildStop, verified_student
 from .reporting import display_quality
+from .sources import lock_path, student_label, weight_file
 
 
 class ExternalOOM(RuntimeError):
@@ -79,7 +80,7 @@ def definition(args):
             "restored_root": str(args.restored_root.resolve()) if args.student == "restored" else None,
             "reference_python": str(args.reference_python.expanduser().absolute()) if args.student == "restored" else None,
             "restored_checkpoint_complete_sha256": restored_identity,
-            "models_lock_sha256": sha256(ROOT / "models.lock.json"),
+            "models_lock_sha256": sha256(lock_path(args.student, ROOT)),
             "grid_settings_sha256": sha256(args.settings.resolve()),
             "grid_work": str(args.grid_work.resolve())}
 
@@ -88,11 +89,13 @@ def storage_projection(value):
     """Conservative remaining-space estimate from pinned sizes, not a fit claim."""
     from gridlib import schedule
     milestone_count = len(schedule.active_milestones())
-    locked = read_json(ROOT / "models.lock.json")
+    locked = read_json(lock_path(value["student"], ROOT))
     specs = [locked["models"]["teacher"], locked["evaluation_data"]]
-    if value["student"] == "public":
-        specs.append(locked["models"]["public_student"])
-        student_bytes = next(item["bytes"] for item in specs[-1]["files"] if item["path"] == "model.safetensors")
+    label = student_label(value["student"])
+    if label is not None:
+        specs.append(locked["models"][label])
+        student_bytes = next(item["bytes"] for item in specs[-1]["files"]
+                             if item["path"] == weight_file(specs[-1]))
     else:
         from sftlib.core import config
         from sftlib.checkpoints import resolve
@@ -100,7 +103,7 @@ def storage_projection(value):
         student_bytes = sum(path.stat().st_size for path in resolve(run).glob("*.safetensors"))
         if student_bytes <= 0:
             raise ValueError("Restored student has no safe FP32 initialization weights")
-    teacher_bytes = next(item["bytes"] for item in specs[0]["files"] if item["path"] == "model.safetensors")
+    teacher_bytes = next(item["bytes"] for item in specs[0]["files"] if item["path"] == weight_file(specs[0]))
     parts = {
         "locked_sources": sum(item["bytes"] for spec in specs for item in spec["files"]),
         "canonical_models": student_bytes + (teacher_bytes + 1) // 2,
@@ -126,7 +129,8 @@ def run(args):
     validate_root(grid, allow_new=True)
     os.environ["POD_DISK"] = str(disk)
     from plan import validate
-    validate(read_json(ROOT / "scheme.json"), read_json(ROOT / "models.lock.json"))
+    selected_lock = lock_path(args.student, ROOT)
+    validate(read_json(ROOT / "scheme.json"), read_json(selected_lock))
     configure_local_storage(work)
     runtime(work)  # No GPU call; fail before downloads under the wrong environment.
     value = definition(args)
@@ -154,8 +158,8 @@ def run(args):
             atomic_json(path, {"definition": value, "run_id": uuid.uuid4().hex, "source_fingerprints": code()})
             atomic_json(work / "storage_plan.json", storage)
         pair_root(work).mkdir(exist_ok=True)
-        for target, source in ((work / "models.lock.json", ROOT / "models.lock.json"),
-                               (pair_root(work) / "models.lock.json", ROOT / "models.lock.json"),
+        for target, source in ((work / "models.lock.json", selected_lock),
+                               (pair_root(work) / "models.lock.json", selected_lock),
                                (work / "grid_settings.json", args.settings.resolve())):
             if target.exists():
                 if sha256(target) != sha256(source):

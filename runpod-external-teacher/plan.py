@@ -7,9 +7,11 @@ from pathlib import Path, PurePosixPath
 import re
 import sys
 
+sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT.parent / "runpod-gkd"))
 from gridlib import schedule
+from external_workflow.sources import STUDENT_MODES, lock_path, student_label, weight_file
 
 
 def read(path):
@@ -66,7 +68,20 @@ def validate(scheme, locked):
             require(re.fullmatch(r"[a-f0-9]{" + str(64 if key == "sha256" else 40) + "}", item[key]) is not None,
                     f"{label}: invalid {key}")
         if label != "data":
-            require("model.safetensors" in seen and "config.json" in seen and "tokenizer.json" in seen,
+            # Existing locks retain their exact bytes and safetensors-only meaning.
+            # Alternate formats must explicitly name both the format and file;
+            # never infer a .bin source or fall back to another remote artifact.
+            weight_filename = weight_file(source)
+            weight_files = {name for name in seen if name.endswith((".safetensors", ".bin"))
+                            or name.endswith((".safetensors.index.json", ".bin.index.json"))}
+            require(weight_files == {weight_filename}, f"{label}: ambiguous or missing weight source")
+            tokenizer_files = source.get("tokenizer_files", ["tokenizer.json"])
+            require(isinstance(tokenizer_files, list) and tokenizer_files
+                    and all(isinstance(name, str) for name in tokenizer_files),
+                    f"{label}: invalid tokenizer asset declaration")
+            require(len(set(tokenizer_files)) == len(tokenizer_files) and "tokenizer.json" in tokenizer_files,
+                    f"{label}: incomplete or repeated tokenizer asset declaration")
+            require({"config.json", weight_filename, *tokenizer_files} <= seen,
                     f"{label}: incomplete model source manifest")
     require(scheme["runtime"]["grid_transformers"] == locked["models"]["teacher"]["saved_transformers_version"],
             "Default native environment must match the public teacher export")
@@ -78,8 +93,8 @@ def grid_cells(grid):
 
 
 def build(student="restored"):
-    require(student in ("restored", "public"), "Choose restored or public student explicitly")
-    scheme, locked = validate(read(ROOT / "scheme.json"), read(ROOT / "models.lock.json"))
+    label = student_label(student)
+    scheme, locked = validate(read(ROOT / "scheme.json"), read(lock_path(student, ROOT)))
     stages = [
         "preflight_owned_one_disk_paths_and_peak_space",
         "verify_existing_isolated_native_5_20_2_environment",
@@ -90,6 +105,8 @@ def build(student="restored"):
     stages += ["download_and_verify_locked_teacher_sources"]
     if student == "public":
         stages += ["download_and_verify_locked_public_student_sources"]
+    if student == "weak":
+        stages += ["download_and_verify_locked_weak_student_sources"]
     stages += [
         "audit_native_tensor_aliases_scaling_and_loading_diagnostics",
         "audit_token_ids_normalization_and_data_tokenization",
@@ -111,10 +128,11 @@ def build(student="restored"):
     ]
     cells = grid_cells(scheme["grid"])
     trajectories = [schedule.milestone(percent, schedule.DEFAULT_END_POINTS) for percent in schedule.PERCENTAGES]
-    selected = locked["models"]["public_student"] if student == "public" else {
+    selected = locked["models"][label] if label is not None else {
         "kind": "restored_local_sft", "source": scheme["storage"]["restored_student_source"],
         "pin": "verify the complete copied role, original run, checkpoint/export/data/evaluation hashes",
     }
+    command = "external_teacher.py --student weak run" if student == "weak" else "external_teacher.py run"
     return {
         "status": "implemented_gpu_validation_required",
         "operation": "read-only plan; no downloads, ML imports, CUDA, training, setup or writes",
@@ -126,14 +144,14 @@ def build(student="restored"):
         "stages": stages, "grid_cells": cells, "training_design": schedule.DESIGN,
         "grid_trajectories": trajectories,
         "campaign": schedule.campaign(),
-        "execution": {"command": "external_teacher.py run", "manual_stage_or_pilot_commands": False,
+        "execution": {"command": command, "manual_stage_or_pilot_commands": False,
                       "manual_approval_pauses": False, "automatic_calibration": True},
         "development": {"smoke_command": "external_teacher.py dev-smoke", "included_in_standard_run": False},
         "grid_totals": {"cells": len(cells), "training_trajectories": len(trajectories), **{
             key: sum(item[key] for item in trajectories) for key in
             ("points", "examples", "on_policy_examples", "off_policy_examples", "updates", "unspent_points")}},
         "implementation_required": [],
-        "warning": "Use external_teacher.py run in the isolated native environment, not the local-SFT pipeline. "
+        "warning": f"Use {command} in the isolated native environment, not the local-SFT pipeline. "
                    "No GPU compatibility/quality claim is made by this plan: the real run enforces validation "
                     "and technical integrity checks before training. Explicit run authorizes the full experiment.",
     }
@@ -141,7 +159,7 @@ def build(student="restored"):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--student", choices=("restored", "public"), default="restored")
+    parser.add_argument("--student", choices=STUDENT_MODES, default="restored")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     result = build(args.student)
@@ -155,7 +173,7 @@ def main():
     for index, stage in enumerate(result["stages"], 1):
         print(f"{index:2}. {stage}")
     print("Grid totals:", json.dumps(result["grid_totals"]))
-    print("Operational entry point: external_teacher.py run (explicit opt-in after setup).")
+    print(f"Operational entry point: {result['execution']['command']} (explicit opt-in after setup).")
     print(result["warning"])
 
 
