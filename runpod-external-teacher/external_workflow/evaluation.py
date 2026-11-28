@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import json
 import math
+from pathlib import Path
 import time
 
 from .common import (atomic_json, cached, digest, identity, pair_root, publish, read_json,
                      request, runtime, sha256, temporary, verify)
 from .data import load as load_data, tokenizer as load_tokenizer
 from .models import load_model
-from sftlib.console import progress
+from sftlib.console import message, progress
 from gridlib.policy import PROTOCOL, VALIDATION_N
 from sftlib.t5_contract import expected_profile
 
@@ -18,7 +19,65 @@ def model_path(work, role):
     return pair_root(work) / "models" / f"{role}_{'fp32' if role == 'student' else 'bf16'}"
 
 
+def validation_identity(work, role):
+    if role not in ("student", "teacher"):
+        raise ValueError("Unknown external validation role")
+    return identity(work, "validation", role=role,
+        model_complete_sha256=sha256(model_path(work, role) / "COMPLETE.json"),
+        data_complete_sha256=sha256(pair_root(work) / "student/prepared/COMPLETE.json"),
+        protocol=PROTOCOL)
+
+
+def cached_validation(work, role):
+    """Reuse a published cache in our exclusively controlled directory.
+
+    Completion/identity and small metadata are checked, not model weights or
+    prediction contents. Initial publication already verified the complete
+    artifact. Explicit pair verification/auditing retains full byte checks.
+    """
+    if role not in ("student", "teacher"):
+        raise ValueError("Unknown external validation role")
+    final = pair_root(work) / "validation" / role
+    if not final.exists():
+        return None
+    if not (final / "COMPLETE.json").is_file():
+        raise ValueError(f"Incomplete published validation cache; preserve and inspect {final}")
+    marker = verify(final, validation_identity(work, role), full=False)
+    files = marker.get("files", {})
+    if not {"metrics.json", "predictions.jsonl"} <= files.keys():
+        raise ValueError("Validation cache lacks saved metrics/predictions")
+    if sha256(final / "metrics.json") != files["metrics.json"].get("sha256"):
+        raise ValueError("Validation cache metrics changed")
+    metrics = read_json(final / "metrics.json")
+    if (metrics.get("status") != "complete" or metrics.get("split") != "validation"
+            or metrics.get("n") != VALIDATION_N or metrics.get("precision") != "bfloat16"):
+        raise ValueError("Validation cache is not a completed full native BF16 validation")
+    scores = metrics.get("scores", {})
+    if (not isinstance(scores, dict) or any(
+            type(scores.get(key)) not in (int, float) or not math.isfinite(scores[key])
+            for key in ("rouge1", "rouge2", "rougeL"))):
+        raise ValueError("Validation cache has incomplete/nonfinite metrics")
+    predictions = files["predictions.jsonl"]
+    prediction_hash = predictions.get("sha256")
+    if (not isinstance(prediction_hash, str) or len(prediction_hash) != 64
+            or any(char not in "0123456789abcdef" for char in prediction_hash)
+            or type(predictions.get("bytes")) is not int or predictions["bytes"] <= 0
+            or metrics.get("predictions_sha256") != prediction_hash
+            or (final / "predictions.jsonl").stat().st_size != predictions.get("bytes")):
+        raise ValueError("Validation cache predictions are incomplete or refer to different saved results")
+    if not isinstance(metrics.get("runtime"), dict) or not metrics["runtime"]:
+        raise ValueError("Validation cache has no saved native runtime")
+    saved_runtime = Path(work) / "native_runtime.json"
+    if saved_runtime.is_file() and metrics.get("runtime") != read_json(saved_runtime):
+        raise ValueError("Validation cache belongs to a different native runtime")
+    return metrics
+
+
 def evaluate(work, role, batch_size):
+    if cached_validation(work, role) is not None:
+        message(f"External {role} validation cache hit; reusing {pair_root(work) / 'validation' / role}")
+        return
+    # Cache hits must not import ML libraries, load models or initialize CUDA.
     import torch
     from rouge_score import rouge_scorer
     from sftlib.data import batch
@@ -26,11 +85,7 @@ def evaluate(work, role, batch_size):
     final = pair_root(work) / "validation" / role
     model_dir = model_path(work, role)
     verify(model_dir, identity(work, "model", role=role))
-    expected = identity(work, "validation", role=role, model_complete_sha256=sha256(model_dir / "COMPLETE.json"),
-                        data_complete_sha256=sha256(pair_root(work) / "student/prepared/COMPLETE.json"),
-                        protocol=PROTOCOL)
-    if cached(final, expected):
-        return
+    expected = validation_identity(work, role)
     if type(batch_size) is not int or batch_size < 1:
         raise ValueError("Positive validation batch required")
     device, info = runtime(work, gpu=True)

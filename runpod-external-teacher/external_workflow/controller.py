@@ -192,7 +192,15 @@ def run(args):
                 if not runner.worker(stage, python):
                     status("paused", stage=stage)
                     return
+            from .evaluation import cached_validation
             for role, initial in (("student", 16), ("teacher", 4)):
+                if cached_validation(work, role) is not None:
+                    cache_path = pair_root(work) / "validation" / role
+                    status(role + "_validation", cache_hit=True, cache=str(cache_path))
+                    message(f"External workflow: {role} validation cache hit; skipping worker ({cache_path})")
+                    append(work / "validation_cache_hits.jsonl", {
+                        "role": role, "cache": str(cache_path), "definition_sha256": digest(value)})
+                    continue
                 state_path = work / f"{role}_validation_batch.json"
                 if state_path.exists():
                     record = read_json(state_path)
