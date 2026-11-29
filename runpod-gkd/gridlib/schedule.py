@@ -206,3 +206,78 @@ def plan(end_points=DEFAULT_END_POINTS):
         "warning": "Milestones are correlated prefixes, not independent budget runs. "
                    "Training costs are counted once per mixture, not once per evaluation.",
     }
+
+
+# Keep the historical recipe byte-for-byte interpretable. Selection happens once
+# in each CLI process, before loading workers/controllers or their default args.
+LEGACY_DESIGN = DESIGN
+_legacy_constants = {name: globals()[name] for name in
+                     ("FINAL_POINTS", "DEFAULT_END_POINTS", "EVALUATION_POINTS", "DESIGN")}
+_legacy_functions = {name: globals()[name] for name in (
+    "require_design", "validate_root", "boundaries", "trajectory", "trajectories",
+    "require_trajectory", "require_milestone", "groups_after", "boundary_steps",
+    "accounting", "update", "milestone", "milestones", "evaluation_points",
+    "active_milestones", "campaign", "training_directory", "evaluation_directory", "plan")}
+_recipe = "legacy160"
+_legacy_protocol = None
+
+
+def recipe():
+    return _recipe
+
+
+def is_forked():
+    return _recipe == "fork320"
+
+
+def configure(name="auto", root=None):
+    """No ML imports, writes, migrations or inference of a new recipe for old work."""
+    global _recipe, _legacy_protocol
+    from . import policy
+    if _legacy_protocol is None:
+        import copy
+        _legacy_protocol = copy.deepcopy(policy.PROTOCOL)
+    if name == "auto":
+        from .shared import read_json
+        path = None if root is None else root / "binding.json"
+        if path is not None and path.is_file():
+            kind = read_json(path).get("training_design", {}).get("kind")
+            if kind == LEGACY_DESIGN["kind"]:
+                name = "legacy160"
+            elif kind == "shared-trunk-forked-cooldown-320k-v1":
+                name = "fork320"
+            else:
+                raise ValueError("Unknown saved training recipe; long-horizon checkpoints cannot be relabeled. "
+                                 "Preserve this directory and use a NEW grid directory.")
+        else:
+            name = "fork320"
+    if name not in ("legacy160", "fork320"):
+        raise ValueError("Unknown training recipe")
+    _recipe = name
+    import copy
+    policy.PROTOCOL.clear()
+    policy.PROTOCOL.update(copy.deepcopy(_legacy_protocol))
+    if is_forked():
+        from . import fork_schedule
+        for key in _legacy_constants:
+            globals()[key] = getattr(fork_schedule, key)
+        policy.PROTOCOL.update(
+            point_costs={"off_policy_example": 1, "on_policy_example": 1.3},
+            lr_schedule="shared_16k_warmup_plateau_then_branch_40k_linear_cooldown")
+    else:
+        globals().update(_legacy_constants)
+    return name
+
+
+def _dispatch(name):
+    def call(*args, **kwargs):
+        if is_forked():
+            from . import fork_schedule
+            return getattr(fork_schedule, name)(*args, **kwargs)
+        return _legacy_functions[name](*args, **kwargs)
+    call.__name__ = name
+    return call
+
+
+for _function_name in _legacy_functions:
+    globals()[_function_name] = _dispatch(_function_name)

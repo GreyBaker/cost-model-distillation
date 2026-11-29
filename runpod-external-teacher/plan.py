@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import sys
@@ -34,12 +35,15 @@ def validate(scheme, locked):
             and scheme["grid"]["estimate_approval_required"] is False,
             "The explicit run command must execute without manual approval pauses")
     grid = scheme["grid"]
-    require(grid["training_design"] == schedule.DESIGN["kind"], "Grid/LR recipe changed")
+    # scheme.json describes the frozen external-pair workflow, including its
+    # historical grid metadata. A different operational grid must not rewrite it.
+    design = schedule.LEGACY_DESIGN
+    require(grid["training_design"] == design["kind"], "Grid/LR recipe changed")
     for key in ("lr_horizon", "lr_warmup_points", "lr_cooldown_begin_points", "lr_cooldown_end_points"):
-        require(grid[key] == schedule.DESIGN[key], "Grid LR schedule changed")
-    require(grid["evaluation_points"] == list(schedule.EVALUATION_POINTS), "Grid milestones changed")
-    require(grid["default_end_points"] == schedule.DEFAULT_END_POINTS, "Default campaign endpoint changed")
-    require(grid["final_points"] == schedule.FINAL_POINTS
+        require(grid[key] == design[key], "Grid LR schedule changed")
+    require(grid["evaluation_points"] == design["evaluation_points"], "Grid milestones changed")
+    require(grid["default_end_points"] == design["final_points"], "Default campaign endpoint changed")
+    require(grid["final_points"] == design["final_points"]
             and grid["recovery_every_points"] == schedule.RECOVERY_POINTS,
             "Continuous trajectory/recovery horizon changed")
     require(grid["on_policy_percentages"] == [0, 25, 50, 75, 100], "Grid mixture axis changed")
@@ -92,7 +96,19 @@ def grid_cells(grid):
     return schedule.active_milestones(grid["default_end_points"])
 
 
-def build(student="restored"):
+def build(student="restored", *, recipe="legacy160", grid_work=None):
+    """Direct callers retain the legacy plan; CLI callers explicitly request auto."""
+    previous = schedule.recipe()
+    try:
+        schedule.configure(recipe, None if grid_work is None else Path(grid_work).expanduser().resolve())
+        if grid_work is not None:
+            schedule.validate_root(Path(grid_work).expanduser().resolve(), allow_new=True)
+        return _build(student)
+    finally:
+        schedule.configure(previous)
+
+
+def _build(student):
     label = student_label(student)
     scheme, locked = validate(read(ROOT / "scheme.json"), read(lock_path(student, ROOT)))
     stages = [
@@ -128,15 +144,19 @@ def build(student="restored"):
         "train_5_continuous_mixtures_through_160k_with_25_retained_evaluated_prefixes",
         "audit_hashes_points_predictions_and_download_outputs",
     ]
-    cells = grid_cells(scheme["grid"])
-    trajectories = [schedule.milestone(percent, schedule.DEFAULT_END_POINTS) for percent in schedule.PERCENTAGES]
+    cells = schedule.active_milestones() if schedule.is_forked() else grid_cells(scheme["grid"])
+    trajectories = (schedule.trajectories() if schedule.is_forked() else
+                    [schedule.milestone(percent, schedule.DEFAULT_END_POINTS) for percent in schedule.PERCENTAGES])
     selected = locked["models"][label] if label is not None else {
         "kind": "restored_local_sft", "source": scheme["storage"]["restored_student_source"],
         "pin": "verify the complete copied role, original run, checkpoint/export/data/evaluation hashes",
     }
     command = (f"external_teacher.py --student {student} run" if student in ("weak", "pki")
                else "external_teacher.py run")
-    return {
+    if schedule.is_forked():
+        stages[-2] = "train_5_shared_trunks_and_15_isolated_40k_cooldowns_with_15_evaluated_endpoints"
+        command = f"external_teacher.py --student {student} --grid-recipe fork320 run"
+    result = {
         "status": "implemented_gpu_validation_required",
         "operation": "read-only plan; no downloads, ML imports, CUDA, training, setup or writes",
         "teacher": {key: locked["models"]["teacher"][key] for key in
@@ -158,14 +178,57 @@ def build(student="restored"):
                    "No GPU compatibility/quality claim is made by this plan: the real run enforces validation "
                     "and technical integrity checks before training. Explicit run authorizes the full experiment.",
     }
+    if schedule.is_forked():
+        from gridlib.fork_schedule import tasks
+        runtime_tasks = tasks()
+        # Endpoint counters include the inherited prefix. Count only work
+        # actually executed by each task, never the prefix again per branch.
+        totals = {key: 0 for key in ("points_ticks", "examples", "on_policy_examples",
+                                    "off_policy_examples", "updates")}
+        for item in runtime_tasks:
+            start = schedule.accounting(item, item["start_step"])
+            end = schedule.accounting(item, item["updates"])
+            totals["points_ticks"] += end["points_ticks"] - start["points_ticks"]
+            totals["examples"] += end["cursor"] - start["cursor"]
+            totals["updates"] += end["step"] - start["step"]
+            for key in ("on_policy_examples", "off_policy_examples"):
+                totals[key] += end[key] - start[key]
+        totals["points"] = totals["points_ticks"] / 10
+        result["grid_recipe"] = schedule.recipe()
+        result["grid_training_tasks"] = runtime_tasks
+        result["grid_totals"] = {
+            "cells": len(cells), "training_trajectories": len(trajectories),
+            "training_tasks": len(runtime_tasks), **totals,
+            "executed_nominal_points": schedule.plan()["total_executed_nominal_points"],
+        }
+        fork_count = len(schedule.PERCENTAGES) * len(schedule.DESIGN["fork_points"])
+        result["storage"] = {
+            "permanent_full_state_trunk_forks": fork_count,
+            "permanent_full_state_evaluated_endpoints": len(cells),
+            "permanent_full_state_snapshots": fork_count + len(cells),
+            "rolling_full_state_checkpoints_max": 2 * len(runtime_tasks),
+            "full_state_bytes_allowance_per_student_weight_byte": 2,
+            "checkpoint_bytes_per_student_weight_byte": 2 * (
+                fork_count + len(cells) + 2 * len(runtime_tasks)) + 10,
+            "prepared_tables_and_data_caches_allowance_bytes": 10 * 1024 ** 3,
+            "reports_and_miscellaneous_reserve_bytes": 5 * 1024 ** 3,
+            "minimum_free_gib_default": 100,
+            "basis": "Checkpoint allowance includes model plus optimizer per full state and 10 student-weight "
+                     "copies for pilot/transient saves. Sources and canonical models are additional; run computes "
+                     "pinned/actual byte sizes and requires max(projected remaining bytes, minimum free space). "
+                     "Not a fit guarantee; stage-specific free-space guards still apply.",
+        }
+    return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--student", choices=STUDENT_MODES, default="restored")
+    parser.add_argument("--grid-recipe", choices=("auto", "fork320", "legacy160"), default="auto")
+    parser.add_argument("--grid-work", type=Path, default=Path(os.environ.get("GKD_WORK", "external-grid")))
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
-    result = build(args.student)
+    result = build(args.student, recipe=args.grid_recipe, grid_work=args.grid_work)
     if args.json:
         print(json.dumps(result, indent=2))
         return

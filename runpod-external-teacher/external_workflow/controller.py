@@ -22,8 +22,9 @@ class ExternalOOM(RuntimeError):
 
 
 def worker_command(work, stage, python=None, batch=None, attempt=None):
+    from sftlib.model_verification import arguments
     argv = [str(python or sys.executable), "-u", "-B", str(ROOT / "external_teacher.py"),
-            "--work-dir", str(work), "_worker", "--stage", stage]
+            "--work-dir", str(work), *arguments(), "_worker", "--stage", stage]
     if batch is not None:
         argv += ["--batch-size", str(batch)]
     if attempt is not None:
@@ -89,6 +90,12 @@ def storage_projection(value):
     """Conservative remaining-space estimate from pinned sizes, not a fit claim."""
     from gridlib import schedule
     milestone_count = len(schedule.active_milestones())
+    task_count = len(schedule.PERCENTAGES)
+    fork_count = 0
+    if schedule.is_forked():
+        from gridlib.fork_schedule import tasks
+        task_count = len(tasks())
+        fork_count = len(schedule.PERCENTAGES) * len(schedule.DESIGN["fork_points"])
     locked = read_json(lock_path(value["student"], ROOT))
     specs = [locked["models"]["teacher"], locked["evaluation_data"]]
     label = student_label(value["student"])
@@ -109,12 +116,15 @@ def storage_projection(value):
         "canonical_models": student_bytes + (teacher_bytes + 1) // 2,
         # Conservative optimizer upper allowance: another full model per state,
         # though factored Adafactor typically needs substantially less.
-        "grid_5_trajectories_two_rolling_restarts_each": 5 * 2 * 2 * student_bytes,
+        f"grid_{task_count}_{'tasks' if schedule.is_forked() else 'trajectories'}_two_rolling_restarts_each":
+            task_count * 2 * 2 * student_bytes,
         f"grid_{milestone_count}_permanent_full_state_milestones": milestone_count * 2 * student_bytes,
         "grid_pilot_and_transient_checkpoints": 10 * student_bytes,
         "prepared_tables_and_data_caches_allowance": 10 * 1024 ** 3,
         "reports_and_miscellaneous_reserve": 5 * 1024 ** 3,
     }
+    if fork_count:
+        parts[f"grid_{fork_count}_permanent_full_state_trunk_forks"] = fork_count * 2 * student_bytes
     return {"components_bytes": parts, "projected_remaining_bytes": sum(parts.values()),
             "basis": "Pinned raw sizes; BF16 teacher at half FP32; conservative checkpoint/data allowances. "
                      "Already installed environments and copied restored inputs are excluded from remaining space. "
@@ -122,11 +132,24 @@ def storage_projection(value):
 
 
 def run(args):
+    """Recipe selection is process-local; never leak it to pair callers on error."""
+    from gridlib import schedule
+    from sftlib.model_verification import enabled, policy as verification_policy
+    previous = schedule.recipe()
+    try:
+        with verification_policy(getattr(args, "skip_model_verification", enabled())):
+            return _run(args)
+    finally:
+        schedule.configure(previous)
+
+
+def _run(args):
     disk, work, grid = operational_paths(args.pod_disk, args.work_dir, args.grid_work,
         args.restored_root if args.student == "restored" else None,
         args.reference_python if args.student == "restored" else None)
-    from gridlib.schedule import validate_root
-    validate_root(grid, allow_new=True)
+    from gridlib import schedule
+    grid_recipe = schedule.configure(getattr(args, "grid_recipe", "auto"), grid)
+    schedule.validate_root(grid, allow_new=True)
     os.environ["POD_DISK"] = str(disk)
     from plan import validate
     selected_lock = lock_path(args.student, ROOT)
@@ -167,9 +190,18 @@ def run(args):
             else:
                 shutil.copyfile(source, target)
         append(work / "source_provenance.jsonl", {"source_fingerprints": code()})
+        from sftlib.model_verification import enabled, arguments
         append(work / "experiment_invocations.jsonl", {
-            "grid_work": str(grid), "pair_definition_sha256": digest(value),
+            "grid_work": str(grid), "grid_recipe": grid_recipe, "pair_definition_sha256": digest(value),
+            "skip_model_verification": enabled(),
             "authorization": "explicit single-command run; no manual approval pauses"})
+        if enabled():
+            message("WARNING: model verification skipped for cached weight payloads only. "
+                    "File sizes/metadata still checked; same-size changes are trusted.")
+        # Pair preparation/validation is recipe-independent, and its historical
+        # protocol is immutable evidence. Workers also start in legacy mode.
+        # The grid subprocess selects its own training protocol explicitly.
+        schedule.configure("legacy160")
         runner = Runner(work, stop)
 
         def status(phase, **extra):
@@ -235,8 +267,10 @@ def run(args):
             from .pair import approve
             approve(work)
             prefix = [sys.executable, "-u", "-B", str(REPO / "runpod-gkd/distill_grid.py"),
-                      "--sft-work", str(pair_root(work)), "--work-dir", str(grid),
-                      "--settings", str(work / "grid_settings.json")]
+                       "--sft-work", str(pair_root(work)), "--work-dir", str(grid),
+                       *arguments(),
+                       "--recipe", grid_recipe,
+                       "--settings", str(work / "grid_settings.json")]
             status("grid_running", grid=str(grid))
             if not runner.call([*prefix, "run"], "grid-run"):
                 status("paused")

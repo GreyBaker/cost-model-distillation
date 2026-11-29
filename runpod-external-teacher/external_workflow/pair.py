@@ -8,7 +8,7 @@ import time
 from .acquire import matches
 from .common import (PAIR_KIND, PROFILE, ROOT, atomic_json, code, digest, environment, identity,
                      owned, pair_root, read_json, request, sha256, verify)
-from gridlib.policy import PROTOCOL
+from gridlib.policy import PAIR_PROTOCOL as PROTOCOL
 from . import quality_policy
 from .sources import STUDENT_MODES, import_history, student_label
 from sftlib.t5_contract import (CLASSIC_PROFILE, expected_profile, validate_config,
@@ -69,7 +69,7 @@ def inspect(root, full=True, check_runtime=True, *, _candidate=None):
         path = owned(root, relative)
         if sha256(path / "COMPLETE.json") != entry["complete_sha256"]:
             raise ValueError("External artifact completion changed")
-        markers[name] = verify(path, full=full)
+        markers[name] = verify(path, full=full, trust_models=True)
         if markers[name]["identity"]["definition_sha256"] != digest(definition):
             raise ValueError("Mixed external experiment evidence")
     label = student_label(definition["student"])
@@ -81,7 +81,7 @@ def inspect(root, full=True, check_runtime=True, *, _candidate=None):
             raise ValueError("Source identity differs from frozen release lock")
         if full:
             for item in spec["files"]:
-                if not matches(owned(root / "sources" / label, item["path"]), item):
+                if not matches(owned(root / "sources" / label, item["path"]), item, trust_model=label != "xsum"):
                     raise ValueError("Source bytes no longer match published immutable revision")
     for role in ("student", "teacher"):
         if markers[role]["identity"] != stage_identity(definition, "model", role=role):

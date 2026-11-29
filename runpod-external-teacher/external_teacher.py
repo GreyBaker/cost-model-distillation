@@ -14,10 +14,23 @@ from external_workflow.sources import STUDENT_MODES
 
 
 def main():
+    from sftlib.model_verification import FLAG, policy
+    selection = argparse.ArgumentParser(add_help=False)
+    selection.add_argument(FLAG, action="store_true")
+    selected, _ = selection.parse_known_args()
+    with policy(selected.skip_model_verification):
+        return _main()
+
+
+def _main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--skip-model-verification", action="store_true",
+                        help="Trust completed model weight files by identity/size; metadata and new files still verified")
     parser.add_argument("--pod-disk", type=Path, default=os.environ.get("POD_DISK"))
     parser.add_argument("--work-dir", type=Path, default=Path(os.environ.get("EXTERNAL_WORK", "external-work")))
     parser.add_argument("--grid-work", type=Path, default=Path(os.environ.get("GKD_WORK", "external-grid")))
+    parser.add_argument("--grid-recipe", choices=("auto", "fork320", "legacy160"), default="auto",
+                        help="Fresh grid roots use fork320; auto preserves an existing grid binding")
     parser.add_argument("--student", choices=STUDENT_MODES, default="restored",
                         help="Explicit initialization: restored, public T5-small, weak FLAN-XSum, or classic pki")
     parser.add_argument("--restored-root", type=Path, default=os.environ.get("RESTORED_SFT"))
@@ -47,13 +60,16 @@ def main():
     args = parser.parse_args()
     if args.command in (None, "plan"):
         from plan import build
-        result = build(args.student)
+        result = build(args.student, recipe=args.grid_recipe, grid_work=args.grid_work)
         print(json.dumps(result, indent=2) if args.json else
               "\n".join([result["status"], *result["stages"], result["warning"]]))
         return
     if args.command == "verify":
         from external_workflow.pair import inspect
-        result = inspect(args.work_dir.expanduser().resolve() / "pair")
+        from sftlib.model_verification import policy
+        # An explicit verify command remains a complete integrity audit.
+        with policy(False):
+            result = inspect(args.work_dir.expanduser().resolve() / "pair")
         print(json.dumps(result, indent=2))
         return
     if args.command in ("run", "dev-smoke"):

@@ -7,7 +7,7 @@ from .acquire import source, student_source, verified_model_source
 from .common import (PROFILE, atomic_json, cached, check_space, identity, pair_root, publish, read_json,
                      request, runtime, sha256, temporary, verify)
 from .data import load as load_data, tokenizer as load_tokenizer
-from gridlib.policy import PROTOCOL
+from gridlib.policy import PAIR_PROTOCOL as PROTOCOL
 from .sources import import_history
 from sftlib.t5_contract import (CLASSIC_PROFILE, expected_profile as role_profile,
                                 output_scaling_probe, validate_model)

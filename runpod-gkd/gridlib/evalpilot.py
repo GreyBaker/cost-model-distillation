@@ -8,7 +8,7 @@ import uuid
 
 from .policy import PROTOCOL, VALIDATION_N
 from .schedule import require_design, validate_root
-from .shared import atomic_json, read_json, sha256, verify_tree
+from .shared import atomic_json, read_json, sha256
 from sftlib.console import message, progress
 
 
@@ -302,7 +302,8 @@ def worker(root, bound, selected, batch, output):
         marker = read_json(directory / "COMPLETE.json")
         if sha256(directory / "COMPLETE.json") != expected["source_complete_sha256"]:
             raise ValueError("Evaluation-pilot source checkpoint changed")
-        verify_tree(directory, marker["files"])
+        from sftlib.model_verification import verify_grid_model
+        verify_grid_model(directory, bound)
         device, runtime = backend.runtime(bound["settings"])
         if runtime != expected["runtime"]:
             raise ValueError("Evaluation-pilot GPU/software differs from training pilot")

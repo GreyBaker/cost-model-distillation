@@ -1,0 +1,79 @@
+External-teacher grid recipe selection
+====================================
+
+The single external_teacher.py command defaults to --grid-recipe auto.
+For a fresh --grid-work directory this selects fork320. An existing legacy160
+binding selects legacy160 instead. Explicit fork320 against a historical grid
+is rejected: choose a NEW grid directory, never relabel old checkpoints.
+
+Read-only preview (no model imports, GPU, network or work-directory writes):
+  python external_teacher.py --grid-work <fresh-grid-root> --json plan
+
+On an already configured Pod, using the same external --work-dir / approved pair:
+  python external_teacher.py --work-dir <external-work> --grid-work <fresh-grid-root> --grid-recipe fork320 run
+
+For this PKI experiment, from cost-model-distillation/runpod-external-teacher
+in the already validated native environment:
+  python -u -B external_teacher.py --student pki --grid-recipe fork320 --work-dir "$POD_DISK/external-xsum-pki-work" --grid-work "$POD_DISK/external-xsum-pki-fork320-grid" run
+Use the same command again after an interruption. No bind, pilot, approval or
+estimate-acceptance command is needed. Existing external validation caches are
+reused; the grid still calibrates its own A100 batching and common baseline.
+
+Optional fast reuse: add --skip-model-verification before "run" (also supported
+by distill_grid.py). This trusts the payloads of already completed downloaded
+and canonical imported model weights, checking their identities, file sets and
+sizes but NOT rereading their weight hashes. Config/tokenizer/data/report checks,
+runtime/model compatibility, new downloads/exports, and all training/restart
+checkpoint weights and optimizer/RNG state remain verified. Same-size changes
+to trusted cached weights will not be detected. The option is per invocation,
+logged, forwarded to workers, and does not invalidate caches or bind a new
+recipe. External "verify" always performs the full model integrity check.
+
+Paths/environment/student options remain as before. Recipe is operational
+metadata, not an external-pair identity field. Changing grid recipe does not
+invalidate approved pair validation caches. Source fingerprints remain
+provenance/warnings, not a resume gate. The development-only dev-smoke worker
+still uses its historical legacy schedule; it is not part of the experiment.
+
+fork320 evaluates 80K, 160K and 320K endpoints for each of five mixtures.
+Each mixture trains one shared trunk to 280K, preserving full-state forks at
+40K, 120K and 280K. Each endpoint has its own isolated 40K cooldown branch.
+There are 20 runtime tasks (5 trunks, 15 cooldowns), 15 evaluated endpoints,
+and 400K executed nominal points per mixture (2M across the campaign), not
+three separately retrained full prefixes. On-policy point cost is 1.3 versus
+1 for off-policy examples; warmup is 16K points. Old 160K results are not
+prefixes of this recipe.
+
+Storage projection includes all 30 permanent full-state snapshots (15 forks
+and 15 endpoints), up to 40 rolling recovery states (latest two per task),
+plus pilot/transient saves, pinned sources, canonical models and data/report
+allowances. Each full state conservatively allows twice student-weight bytes
+for model plus optimizer. The existing 100 GiB default minimum-free guard and
+stage-specific guards still apply; the initial check uses the larger of the
+projection and minimum-free request. This is not a disk-fit or GPU-fit claim.
+
+Recovery and interpretation
+---------------------------
+Trunk and cooldown run IDs/directories are separate. Forks permanently retain
+model, optimizer, data cursor, mixture RNG and Python/NumPy/Torch/CUDA RNG.
+Child initialization records the parent's completion hash, and saves its own
+full state before its first update. Returning to the trunk never loads a cooled
+child. CUDA OOM retries use a smaller microbatch in a fresh worker, restoring the
+last complete state and preserving effective batch 32. Changing that partition
+does not promise bitwise-equivalent CUDA samples/weights.
+
+summary.csv reports each endpoint's cumulative path time (shared prefix plus its
+cooldown); never sum those paths. summary.json additionally reports campaign
+committed time with shared prefixes counted once, and stage wall/replay costs
+separately. Estimates are informational, not spending caps. Source fingerprint
+changes are recorded, not treated as automatic calibration/resume blockers.
+
+The local optional CPU tests exercise serialization and state restoration only;
+they are not representative A100 fit, runtime, BF16 or T5 validation.
+
+Development verification (not required before a normal Pod run):
+  python -B runpod-gkd/check_trajectories.py
+  python -B runpod-external-teacher/check_external.py --all
+  <isolated-CPU-venv-python> -B runpod-gkd/check_fork320_cpu.py -v
+The first two block real ML imports and network; the last uses only a tiny CPU
+fixture and, if present, reads the uploaded historical optimizer/RNG files.

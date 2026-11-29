@@ -38,6 +38,9 @@ def check_state(state, item):
 
 
 def train(root, bound, item, selected, session_updates=None, microbatch=None, until_points=None):
+    if schedule.is_forked():
+        from .fork_engine import train as train_forked
+        return train_forked(root, bound, item, selected, session_updates, microbatch, until_points)
     schedule.require_design(bound)
     schedule.require_trajectory(item)
     started = time.monotonic()
@@ -234,7 +237,9 @@ def pilot_worker(root, bound, microbatch, online, output):
                                 VRAM=f"{record['peak_reserved_bytes'] / 1024**3:.1f}GiB", refresh=False)
                 bar.update()
         # Checkpoint save and real reload/update are part of fit, not just forward/backward.
-        pilot_run = output.parent / (output.stem + "-restart")
+        # An interrupted fit attempt may already own an unfinished restart
+        # directory. Preserve it and use a new attempt, not an approval stop.
+        pilot_run = output.parent / (output.stem + "-restart-" + uuid.uuid4().hex)
         pilot_run.mkdir(parents=True)
         run = {"run_id": uuid.uuid4().hex, "config": {"microbatch": microbatch, "online": online},
                "signatures": {"binding": sha256(root / "binding.json")}}

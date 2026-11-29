@@ -32,7 +32,8 @@ if __name__ == "__main__":
     try:
         with patch.object(socket.socket, "connect", side_effect=AssertionError("Network blocked")):
             result = unittest.TextTestRunner().run(
-                unittest.defaultTestLoader.loadTestsFromName("test_trajectories"))
+                unittest.defaultTestLoader.loadTestsFromNames(
+                    ("test_trajectories", "test_eval_throughput", "test_fork320")))
     finally:
         sys.meta_path.remove(blocker)
     raise SystemExit(0 if result.wasSuccessful() else 1)

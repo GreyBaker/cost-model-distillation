@@ -33,6 +33,9 @@ def select_pilot(results, candidates):
 
 
 def estimate(root, selected, settings, end_points=schedule.DEFAULT_END_POINTS):
+    if schedule.is_forked():
+        from .fork_reporting import estimate as fork_estimate
+        return fork_estimate(root, selected, settings, end_points)
     from .trajectory_reporting import estimate as trajectory_estimate
     return trajectory_estimate(root, selected, settings, end_points)
 
@@ -53,6 +56,9 @@ def records(path):
 
 
 def summary(root, end_points=schedule.DEFAULT_END_POINTS):
+    if schedule.is_forked():
+        from .fork_reporting import summary as fork_summary
+        return fork_summary(root, end_points)
     bound = schedule.validate_root(root)
     scope = schedule.campaign(end_points)
     from .milestones import latest_restart

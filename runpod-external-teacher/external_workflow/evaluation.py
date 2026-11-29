@@ -11,7 +11,7 @@ from .common import (atomic_json, cached, digest, identity, pair_root, publish, 
 from .data import load as load_data, tokenizer as load_tokenizer
 from .models import load_model
 from sftlib.console import message, progress
-from gridlib.policy import PROTOCOL, VALIDATION_N
+from gridlib.policy import PAIR_PROTOCOL as PROTOCOL, VALIDATION_N
 from sftlib.t5_contract import expected_profile
 
 
@@ -84,7 +84,7 @@ def evaluate(work, role, batch_size):
     from sftlib.modeling import generate
     final = pair_root(work) / "validation" / role
     model_dir = model_path(work, role)
-    verify(model_dir, identity(work, "model", role=role))
+    verify(model_dir, identity(work, "model", role=role), trust_models=True)
     expected = validation_identity(work, role)
     if type(batch_size) is not int or batch_size < 1:
         raise ValueError("Positive validation batch required")

@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 from pathlib import Path
 from .common import digest, read_json, sha256, verify
-from gridlib.policy import PROTOCOL, VALIDATION_N
+from gridlib.policy import PAIR_PROTOCOL as PROTOCOL, VALIDATION_N
 
 RELATIVE = "reports/quality_override"
 KIND = "external-quality-override-v1"

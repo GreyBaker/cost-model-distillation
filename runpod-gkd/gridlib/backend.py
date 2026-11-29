@@ -23,14 +23,13 @@ def runtime(settings):
 
 def load_pair(bound, settings, student_path=None):
     from sftlib import modeling, data
-    from sftlib.core import verify_tree, read_json
+    from sftlib.model_verification import verify_grid_model
     device, signature = runtime(settings)
     paths = bound["inputs"]["paths"]
     source = student_path or paths["student_checkpoint"]
     # Verify bytes before safe deserialization, not just manifest identities.
     for directory in (source, paths["teacher_export"]):
-        directory = Path(directory)
-        verify_tree(directory, read_json(directory / "COMPLETE.json")["files"])
+        verify_grid_model(directory, bound)
     value = {**PROTOCOL, "gradient_checkpointing": True}
     tokenizer, student = modeling.load(source, device, True, value)
     teacher_tokenizer, teacher = modeling.load(paths["teacher_export"], device, False, value)

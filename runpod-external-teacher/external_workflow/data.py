@@ -11,7 +11,7 @@ from .common import (atomic_json, cached, digest, identity, pair_root, publish, 
                      request, runtime, sha256, temporary, verify)
 from sftlib.console import progress
 from sftlib.data import COUNTS
-from gridlib.policy import PROTOCOL
+from gridlib.policy import PAIR_PROTOCOL as PROTOCOL
 
 EDGES = ["  repeated\tspaces\nand newlines  ", "café cafe\u0301 naïve Straße",
          "“Quotes”—dashes… punctuation!", "中文 العربية 🙂", "<extra_id_0> <extra_id_99>",

@@ -12,14 +12,34 @@ from sftlib.console import output as display
 
 
 def main():
+    from sftlib.model_verification import FLAG, policy as verification_policy
+    selection = argparse.ArgumentParser(add_help=False)
+    selection.add_argument(FLAG, action="store_true")
+    selected, _ = selection.parse_known_args()
+    with verification_policy(selected.skip_model_verification):
+        return _main()
+
+
+def _main():
+    # Resolve recipe before importing controllers whose default endpoints depend
+    # on it. Fresh roots use fork320; historical bindings select legacy160.
+    selection = argparse.ArgumentParser(add_help=False)
+    selection.add_argument("--work-dir", type=Path, default=Path(os.environ.get("GKD_WORK", "work")))
+    selection.add_argument("--recipe", choices=("auto", "fork320", "legacy160"), default="auto")
+    requested, _ = selection.parse_known_args()
+    schedule.configure(requested.recipe, requested.work_dir.expanduser().resolve())
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--skip-model-verification", action="store_true",
+                        help="Trust completed canonical model weight files; training checkpoints remain fully verified")
+    parser.add_argument("--recipe", choices=("auto", "fork320", "legacy160"), default="auto",
+                        help="Fresh roots default to fork320; auto preserves an existing binding's recipe")
     parser.add_argument("--work-dir", type=Path, default=Path(os.environ.get("GKD_WORK", "work")))
     parser.add_argument("--sft-work", type=Path, default=Path(os.environ.get("SFT_WORK", "../runpod-sft/work")))
     parser.add_argument("--settings", type=Path, default=policy.ROOT / "settings.json")
     parser.add_argument("--json", action="store_true", help="JSON for plan/summary/estimate/audit reports")
     parser.add_argument("--end-points", type=int, choices=schedule.EVALUATION_POINTS,
                         default=schedule.DEFAULT_END_POINTS,
-                        help="Active endpoint up to 160000; the intended LR horizon remains 160K")
+                        help="Active endpoint within the selected immutable recipe")
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("plan", help="Read-only grid/count/runtime scenarios; no ML imports")
     commands.add_parser("estimate", help="Read-only measured full-grid estimate from saved pilot/baseline")
@@ -75,6 +95,14 @@ def main():
             from gridlib.controller import run
             from sftlib.core import configure_local_storage
             configure_local_storage(root)
+            from sftlib.model_verification import enabled
+            from gridlib.engine import append
+            append(root / "verification_policy.jsonl", {
+                "skip_model_verification": enabled(),
+                "scope": "completed canonical model weights only; state, metadata and fresh artifacts fully verified"})
+            if enabled():
+                from sftlib.console import message
+                message("WARNING: trusting cached model weights by identity/size; same-size changes are not detected.")
             try:
                 run(root, bound, args.settings.resolve(), args.end_points)
             except BaseException as error:
@@ -102,7 +130,11 @@ def main():
             from gridlib.controller import saved_pilot
             from gridlib.recovery import (OOM_EXIT_CODE, evaluation_microbatch, training_microbatch)
             selected = saved_pilot(root)
-            candidates = schedule.trajectories() if operation == "_train" else schedule.milestones()
+            if operation == "_train" and schedule.is_forked():
+                from gridlib.fork_schedule import tasks
+                candidates = tasks()
+            else:
+                candidates = schedule.trajectories() if operation == "_train" else schedule.milestones()
             item = next((x for x in candidates if x["id"] == args.cell), None)
             if item is None and not (operation == "_evaluate" and args.cell == "baseline"):
                 raise ValueError("Explicit grid cell required")
@@ -118,8 +150,15 @@ def main():
                     from gridlib.engine import train
                     if args.session_updates is not None and args.session_updates < 1:
                         raise ValueError("Session pilot update cap must be positive")
+                    target = args.until_points
+                    if target is None:
+                        if schedule.is_forked():
+                            target = (item["budget_points"] if item["kind"] == "cooldown"
+                                      else schedule.campaign(args.end_points)["trunk_end_points"])
+                        else:
+                            target = args.end_points
                     train(root, bound, item, selected, args.session_updates, microbatch=actual_batch,
-                          until_points=args.until_points if args.until_points is not None else args.end_points)
+                          until_points=target)
                 else:
                     from gridlib.evaluation import evaluate
                     if args.output is None:

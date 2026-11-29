@@ -65,7 +65,7 @@ def commands(sft_work, grid_work, reuse_student=False, reuse_sft=False):
         raise ValueError("Choose student-only reuse or complete-pair reuse")
     sft = [sys.executable, "-u", str(SFT_CODE / "prepare_models.py"), "--work-dir", str(sft_work)]
     grid = [sys.executable, "-u", str(ROOT / "distill_grid.py"),
-            "--work-dir", str(grid_work), "--sft-work", str(sft_work)]
+            "--work-dir", str(grid_work), "--sft-work", str(sft_work), "--recipe", "legacy160"]
     if reuse_sft:
         preparation = []
     elif reuse_student:
@@ -82,6 +82,10 @@ def commands(sft_work, grid_work, reuse_student=False, reuse_sft=False):
 
 
 def run(disk, accept_grid_estimate=False, reuse_student=False, reuse_sft=False):
+    # This historical SFT workflow keeps its original grid. New external-pair
+    # campaigns select fork320 through external_teacher.py or distill_grid.py.
+    from gridlib import schedule
+    schedule.configure("legacy160")
     disk = Path(disk).expanduser().resolve(strict=True)
     if not disk.is_dir():
         raise ValueError("POD_DISK must be an existing on-Pod directory")

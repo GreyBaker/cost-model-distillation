@@ -50,7 +50,7 @@ class PkiStudentTests(unittest.TestCase):
             with patch("sys.argv", ["external_teacher.py", "--student", "pki",
                     "--work-dir", str(work), "plan"]), contextlib.redirect_stdout(output):
                 external_teacher.main()
-            self.assertIn("external_teacher.py --student pki run", output.getvalue())
+            self.assertIn("external_teacher.py --student pki --grid-recipe fork320 run", output.getvalue())
             self.assertFalse(work.exists())
             for name in ("torch", "transformers", "datasets", "numpy"):
                 self.assertNotIn(name, sys.modules)

@@ -11,6 +11,9 @@ from .shared import (atomic_json, checkpoints, check_space, read_json, sha256,
 
 
 def verify_run(root, bound, trajectory, selected):
+    if schedule.is_forked():
+        from .fork_engine import verify_run as verify_fork_run
+        return verify_fork_run(root, bound, trajectory, selected)
     from .controller import training_config
     schedule.require_design(bound)
     schedule.require_trajectory(trajectory)
@@ -26,6 +29,9 @@ def verify_run(root, bound, trajectory, selected):
 
 def latest_restart(root, bound, trajectory, selected, *, full=True):
     """Read-only latest full-state restart; permanent copies survive rolling loss."""
+    if schedule.is_forked():
+        from .fork_engine import latest_restart as latest_fork_restart
+        return latest_fork_restart(root, bound, trajectory, selected, full=full)
     run_dir = schedule.training_directory(root, trajectory)
     if not (run_dir / "run.json").exists():
         if run_dir.exists():
@@ -61,6 +67,9 @@ def latest_restart(root, bound, trajectory, selected, *, full=True):
 
 
 def verify(root, bound, item, selected):
+    if schedule.is_forked():
+        from .fork_engine import verify_snapshot
+        return verify_snapshot(root, bound, item, selected)
     schedule.require_design(bound)
     schedule.require_milestone(item)
     from .engine import check_state

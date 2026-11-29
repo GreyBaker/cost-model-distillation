@@ -107,7 +107,15 @@ def seed_checkpoint(root, bound, selected, percent, nominal):
         "execution_config": config}, "synthetic test prefix")
 
 
-class ScheduleTests(unittest.TestCase):
+class LegacyCase(unittest.TestCase):
+    def setUp(self):
+        schedule.configure("legacy160")
+
+    def tearDown(self):
+        schedule.configure("legacy160")
+
+
+class ScheduleTests(LegacyCase):
     def test_nominal_160k_lr_warmup_plateau_and_cooldown(self):
         scope = schedule.campaign()
         self.assertEqual((scope["lr_warmup_points"], scope["lr_cooldown_begin_points"],
@@ -285,7 +293,7 @@ class ScheduleTests(unittest.TestCase):
             self.assertEqual(tree_manifest(disk), before)
 
 
-class TrainingTests(unittest.TestCase):
+class TrainingTests(LegacyCase):
     def test_160k_endpoint_keeps_full_state_and_can_reload_permanent_snapshot(self):
         with tempfile.TemporaryDirectory() as d:
             root, other = Path(d) / "split", Path(d) / "uninterrupted"
@@ -459,7 +467,7 @@ class TrainingTests(unittest.TestCase):
                     engine.check_state({**schedule.accounting(item, 1), "points": 99}, item)
 
 
-class OrchestrationTests(unittest.TestCase):
+class OrchestrationTests(LegacyCase):
     def test_single_cli_run_binds_before_cache_setup_without_manual_prerequisites(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d) / "new-grid"
@@ -471,7 +479,8 @@ class OrchestrationTests(unittest.TestCase):
                 self.assertEqual(bound["training_design"], schedule.DESIGN)
                 self.assertEqual(end_points, 160000)
                 order.append("run")
-            with patch.object(sys, "argv", ["distill_grid.py", "--work-dir", str(root), "run"]), \
+            with patch.object(sys, "argv", ["distill_grid.py", "--recipe", "legacy160",
+                                           "--work-dir", str(root), "run"]), \
                     patch.object(inputs, "separate_work"), \
                     patch.object(inputs, "inspect_pair", return_value={"kind": "test-pair"}), \
                     patch.object(inputs, "code_signature", return_value={"code": "provenance"}), \

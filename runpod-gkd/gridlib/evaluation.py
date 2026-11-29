@@ -6,8 +6,7 @@ from pathlib import Path
 import time
 
 from .policy import PROTOCOL, VALIDATION_N
-from .shared import (atomic_json, read_json, sha256, tree_manifest,
-                     verify_tree)
+from .shared import atomic_json, read_json, sha256, tree_manifest, verify_tree
 from sftlib.console import output as display, progress
 
 
@@ -60,7 +59,8 @@ def evaluate(root, bound, item, selected, output):
     from sftlib import data, modeling
     from . import backend
     directory = source(root, bound, item)
-    verify_tree(directory, read_json(directory / "COMPLETE.json")["files"])
+    from sftlib.model_verification import verify_grid_model
+    verify_grid_model(directory, bound)
     device, runtime = backend.runtime(bound["settings"])
     if runtime != selected["runtime"]:
         raise ValueError("Evaluation runtime differs from the selected pilot")

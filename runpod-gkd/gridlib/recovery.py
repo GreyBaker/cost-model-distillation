@@ -84,5 +84,6 @@ def train_with_recovery(root, item, selected, runner, until_points=None):
             # The new worker restores ONLY this cell's most recent complete checkpoint.
             checkpoint, marker = checkpoint_for_retry(root, item)
             lower(root, root / "training_batching.json", selected["microbatch"], microbatch,
-                  training=True, cell=item["id"], checkpoint=str(checkpoint), step=marker["step"],
+                  training=True, cell=item["id"], checkpoint=str(checkpoint),
+                  step=marker["step"] if marker else 0,
                   failure=error.report, effective_batch_size=32)

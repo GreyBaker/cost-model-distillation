@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import math
 from pathlib import Path
 
@@ -19,6 +20,10 @@ PROTOCOL = {
     "mixture": "exact_fraction_each_update", "budget_policy": "never_exceed",
     "lr_schedule": "5_percent_warmup_75_percent_cooldown_update_point_midpoint",
 }
+# Published external-pair/data/validation identities predate grid recipe
+# selection. Their immutable protocol must not acquire operational point/LR
+# changes from a later grid. Never rewrite those approved artifacts.
+PAIR_PROTOCOL = copy.deepcopy(PROTOCOL)
 
 
 def settings(path=None):

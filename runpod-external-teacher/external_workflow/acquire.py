@@ -15,10 +15,13 @@ from sftlib.console import progress
 from .sources import student_label
 
 
-def matches(path, item):
+def matches(path, item, *, trust_model=False):
     path = Path(path)
     if not path.is_file() or path.is_symlink() or path.stat().st_size != item["bytes"]:
         return False
+    from sftlib.model_verification import enabled, weight_file
+    if trust_model and enabled() and weight_file(path.name):
+        return True
     if "sha256" in item:
         return sha256(path) == item["sha256"]
     h = hashlib.sha1(f"blob {item['bytes']}\0".encode())
@@ -93,7 +96,8 @@ def acquire(work):
         expected = identity(work, "source", label=label, source=spec)
         final = source(work, label)
         if cached(final, expected):
-            if any(not matches(owned(final, item["path"]), item) for item in spec["files"]):
+            if any(not matches(owned(final, item["path"]), item, trust_model=label != "xsum")
+                   for item in spec["files"]):
                 raise ValueError("Cached source no longer matches release hashes")
             continue
         # Deterministic, owned download area supports transfer resume across invocations.
@@ -177,8 +181,8 @@ def verified_model_source(work, role):
     label = "teacher" if role == "teacher" else student_label(run["definition"]["student"])
     spec = read_json(Path(work) / "models.lock.json")["models"][label]
     path = source(work, label)
-    verify(path, identity(work, "source", label=label, source=spec))
-    if any(not matches(owned(path, entry["path"]), entry) for entry in spec["files"]):
+    verify(path, identity(work, "source", label=label, source=spec), trust_models=True)
+    if any(not matches(owned(path, entry["path"]), entry, trust_model=True) for entry in spec["files"]):
         raise ValueError("Public source bytes differ from locked release")
     if label == "weak_student":
         # Publisher JSON is evidence of history, never recoverable optimizer/RNG

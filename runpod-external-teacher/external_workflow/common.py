@@ -121,7 +121,7 @@ def identity(work, stage, **extra):
     return {"definition_sha256": digest(request(work)["definition"]), "stage": stage, **extra}
 
 
-def verify(path, expected=None, full=True):
+def verify(path, expected=None, full=True, *, trust_models=False):
     path = Path(path)
     if path.is_symlink():
         raise ValueError("Symlink artifact")
@@ -139,7 +139,11 @@ def verify(path, expected=None, full=True):
     if actual != set(marker["files"]):
         raise ValueError("Sealed artifact contains missing or unmanifested files")
     if full:
-        verify_tree(path, marker["files"])
+        if trust_models:
+            from sftlib.model_verification import model_artifact, verify_model_tree
+            verify_model_tree(path, marker["files"], allow_skip=model_artifact(marker))
+        else:
+            verify_tree(path, marker["files"])
     return marker
 
 
@@ -171,7 +175,7 @@ def publish(temporary_path, final, expected, **metadata):
 
 def cached(path, expected):
     if Path(path).exists():
-        verify(path, expected)
+        verify(path, expected, trust_models=True)
         return True
     return False
 

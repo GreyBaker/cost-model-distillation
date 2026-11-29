@@ -18,8 +18,11 @@ from sftlib.console import message, output as display, run_logged
 
 
 def command(root, sft_work, settings_path, operation, *extra, end_points=schedule.DEFAULT_END_POINTS):
+    from sftlib.model_verification import arguments
     return [sys.executable, "-u", str(ROOT / "distill_grid.py"), "--work-dir", str(root),
-            "--sft-work", str(sft_work), "--settings", str(settings_path),
+             "--sft-work", str(sft_work), "--settings", str(settings_path),
+             "--recipe", schedule.recipe(),
+             *arguments(),
             "--end-points", str(end_points), operation, *map(str, extra)]
 
 
@@ -211,6 +214,9 @@ def run(root, bound, settings_path, end_points=schedule.DEFAULT_END_POINTS):
 
 def run_trajectories(root, bound, selected, runner, stop, end_points=schedule.DEFAULT_END_POINTS):
     """Resume each mixture's single full-state trajectory between evaluated prefixes."""
+    if schedule.is_forked():
+        from .fork_controller import run_trajectories as run_forked
+        return run_forked(root, bound, selected, runner, stop, end_points)
     schedule.require_design(bound)
     scope = schedule.campaign(end_points)
     from .milestones import latest_restart
