@@ -220,6 +220,7 @@ _legacy_functions = {name: globals()[name] for name in (
     "active_milestones", "campaign", "training_directory", "evaluation_directory", "plan")}
 _recipe = "legacy160"
 _legacy_protocol = None
+RECIPE_CHOICES = ("auto", "fork320", "fork320-v1", "legacy160")
 
 
 def recipe():
@@ -227,7 +228,7 @@ def recipe():
 
 
 def is_forked():
-    return _recipe == "fork320"
+    return _recipe in ("fork320", "fork320-v1")
 
 
 def configure(name="auto", root=None):
@@ -245,13 +246,15 @@ def configure(name="auto", root=None):
             if kind == LEGACY_DESIGN["kind"]:
                 name = "legacy160"
             elif kind == "shared-trunk-forked-cooldown-320k-v1":
+                name = "fork320-v1"
+            elif kind == "shared-trunk-forked-cooldown-320k-v2":
                 name = "fork320"
             else:
                 raise ValueError("Unknown saved training recipe; long-horizon checkpoints cannot be relabeled. "
                                  "Preserve this directory and use a NEW grid directory.")
         else:
             name = "fork320"
-    if name not in ("legacy160", "fork320"):
+    if name not in RECIPE_CHOICES or name == "auto":
         raise ValueError("Unknown training recipe")
     _recipe = name
     import copy
@@ -259,10 +262,12 @@ def configure(name="auto", root=None):
     policy.PROTOCOL.update(copy.deepcopy(_legacy_protocol))
     if is_forked():
         from . import fork_schedule
+        fork_schedule.configure_version(1 if name == "fork320-v1" else 2)
         for key in _legacy_constants:
             globals()[key] = getattr(fork_schedule, key)
         policy.PROTOCOL.update(
-            point_costs={"off_policy_example": 1, "on_policy_example": 1.3},
+            point_costs={"off_policy_example": 1,
+                         "on_policy_example": fork_schedule.DESIGN["point_ticks"]["on_policy_example"] / 10},
             lr_schedule="shared_16k_warmup_plateau_then_branch_40k_linear_cooldown")
     else:
         globals().update(_legacy_constants)

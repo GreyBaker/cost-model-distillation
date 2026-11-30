@@ -176,6 +176,9 @@ def saved(root, bound, selected):
 
 def _saved(root, bound, selected):
     value = read_json(root / "evaluation_pilot.json")
+    from . import batchpolicy
+    if value.get("mode") == batchpolicy.MODE:
+        return batchpolicy.saved_evaluation(root, selected)
     expected = request(root, bound, selected)
     if semantic_request(value.get("request", {})) != semantic_request(expected):
         raise ValueError("Saved evaluation pilot differs from bound model/settings/runtime")

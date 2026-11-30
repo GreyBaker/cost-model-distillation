@@ -1,4 +1,4 @@
-"""Exact 10/13-tick accounting for a shared trunk and isolated cooldown forks."""
+"""Versioned exact-tick accounting for a shared trunk and isolated cooldown forks."""
 from __future__ import annotations
 
 from bisect import bisect_left
@@ -13,7 +13,7 @@ PERCENTAGES = (0, 25, 50, 75, 100)
 TICKS_PER_POINT = 10
 COOLDOWN_POINTS = 40_000
 TRUNK_POINTS = 280_000
-DESIGN = {
+V1_DESIGN = {
     "kind": "shared-trunk-forked-cooldown-320k-v1",
     "final_points": FINAL_POINTS, "evaluation_points": list(EVALUATION_POINTS),
     "point_ticks": {"per_point": 10, "off_policy_example": 10, "on_policy_example": 13},
@@ -24,12 +24,28 @@ DESIGN = {
     "update_policy": "batch_32_except_short_update_at_recovery_boundary",
     "fork_policy": "restore_model_optimizer_cursor_and_all_rng_from_immutable_trunk_fork",
 }
+V2_DESIGN = {**V1_DESIGN, "kind": "shared-trunk-forked-cooldown-320k-v2",
+             "point_ticks": {"per_point": 10, "off_policy_example": 10, "on_policy_example": 18}}
+DESIGN = V2_DESIGN
+
+
+def configure_version(version):
+    """Switch process-local accounting, never reinterpret an existing binding."""
+    global DESIGN
+    if version not in (1, 2):
+        raise ValueError("Unknown fork320 point-policy version")
+    DESIGN = V1_DESIGN if version == 1 else V2_DESIGN
+    # Percent-only caches must not leak a previous version's counts/steps.
+    boundaries.cache_clear()
+    boundary_steps.cache_clear()
 
 
 def require_design(bound):
     if bound.get("training_design") != DESIGN:
-        raise ValueError("This is the 320K forked recipe (1:1.3, 16K warmup, 40K cooldown). "
-                         "Use a NEW grid directory; historical checkpoints cannot be relabeled.")
+        ratio = DESIGN["point_ticks"]["on_policy_example"] / TICKS_PER_POINT
+        raise ValueError(f"This is {DESIGN['kind']} (off=1/on={ratio}, 16K warmup, 40K cooldown). "
+                         "Use a NEW grid directory; historical checkpoints cannot be relabeled. "
+                         "Use auto to resume an existing 1.3 fork320-v1 grid unchanged.")
 
 
 def validate_root(root, *, allow_new=False):
@@ -41,7 +57,9 @@ def mixture(percent):
     if percent not in PERCENTAGES:
         raise ValueError("Unknown on-policy percentage")
     f = Fraction(percent, 100)
-    return f.numerator, f.denominator, 10 * f.denominator + 3 * f.numerator
+    extra_ticks = DESIGN["point_ticks"]["on_policy_example"] - TICKS_PER_POINT
+    return (f.numerator, f.denominator,
+            TICKS_PER_POINT * f.denominator + extra_ticks * f.numerator)
 
 
 @lru_cache(maxsize=5)

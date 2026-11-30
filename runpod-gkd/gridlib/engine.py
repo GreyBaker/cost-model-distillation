@@ -65,10 +65,10 @@ def train(root, bound, item, selected, session_updates=None, microbatch=None, un
         run = read_json(run_file)
         if run["config"] != value or run["signatures"] != signatures:
             raise ValueError("Cell configuration/pilot/input identity changed")
-        # Never silently restart an initialized cell that has no complete restart.
+        # A first-load/save OOM may leave owned metadata but no update-zero state.
         from .milestones import latest_restart
         checkpoint, marker = latest_restart(root, bound, item, selected)
-        if marker["step"] > target_step:
+        if marker is not None and marker["step"] > target_step:
             message(f"{item['id']} already exceeds requested endpoint; leaving checkpoints unchanged.")
             return
     else:

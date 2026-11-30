@@ -94,4 +94,6 @@ def code_signature():
 
 def plan(end_points=None):
     from .schedule import plan as continuous_plan
-    return continuous_plan(**({} if end_points is None else {"end_points": end_points}))
+    from .batchpolicy import plan as batch_plan
+    return {**continuous_plan(**({} if end_points is None else {"end_points": end_points})),
+            "batch_policy": batch_plan()}

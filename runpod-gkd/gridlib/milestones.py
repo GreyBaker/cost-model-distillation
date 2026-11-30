@@ -45,9 +45,13 @@ def latest_restart(root, bound, trajectory, selected, *, full=True):
         if item["trajectory_id"] == trajectory["id"] and (owner / "snapshot.json").exists():
             candidates.append((item["updates"], owner / "checkpoint", item))
     if not candidates:
-        if not full:
-            return None, None  # A first save can fail; reporting must still show pending work.
-        raise ValueError("Initialized trajectory has no complete full-state restart")
+        # Loading/initial saving may OOM before an update-zero checkpoint exists.
+        # Restart fresh ONLY when no update has been recorded; never erase history.
+        from .reporting import records
+        if any(row.get("event") == "update" for path in (run_dir / "sessions").glob("*.jsonl")
+               for row in records(path)):
+            raise ValueError("Recorded training has no complete full-state restart")
+        return None, None
     step, checkpoint, item = max(candidates, key=lambda row: row[0])
     if type(step) is not int or not 0 <= step <= trajectory["updates"]:
         raise ValueError("Invalid saved trajectory update count")

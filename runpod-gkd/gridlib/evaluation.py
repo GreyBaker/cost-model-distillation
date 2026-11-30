@@ -53,7 +53,7 @@ def evaluate(root, bound, item, selected, output):
     if output.exists():
         return verify(output, expected)
     if not (root / "evaluation_pilot.json").exists():
-        raise ValueError("Run the once-only evaluation batch pilot before new evaluations")
+        raise ValueError("Record the evaluation batch selection before new evaluations")
     import torch
     from rouge_score import rouge_scorer
     from sftlib import data, modeling
@@ -63,7 +63,7 @@ def evaluate(root, bound, item, selected, output):
     verify_grid_model(directory, bound)
     device, runtime = backend.runtime(bound["settings"])
     if runtime != selected["runtime"]:
-        raise ValueError("Evaluation runtime differs from the selected pilot")
+        raise ValueError("Evaluation runtime differs from the recorded batch selection")
     tokenizer, model = modeling.load(directory, device, False, {**PROTOCOL, "gradient_checkpointing": False})
     dataset = data.load(Path(bound["inputs"]["sft_work"]) / "student")["validation"]
     ids = list(map(str, dataset["id"]))

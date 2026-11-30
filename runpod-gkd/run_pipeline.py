@@ -172,7 +172,7 @@ def main():
                 "reuse_sft": getattr(args, "reuse_sft", False),
                 "prerequisites": "One disposable POD_DISK, both source folders and the SFT venv already set up.",
                 "approval": "SFT training requires recipe acceptance; --reuse-sft only verifies restored roles. "
-                             "The grid runs automatically, including calibration and audit."},
+                             "The grid runs automatically with saved/fixed batches and audit; no grid pilots or forecast."},
                "SFT to GKD pipeline", args.json)
         return
     if args.pod_disk is None:

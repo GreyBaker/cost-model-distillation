@@ -138,9 +138,9 @@ def _build(student):
         "display_informational_quality_and_verify_technical_integrity",
         "publish_honest_external_pair_manifest_atomically",
         "bind_new_grid_through_required_external_pair_adapter",
-        "automatic_joint_training_fit_calibration",
-        "existing_once_only_student_inference_calibration_and_full_baseline",
-        "print_measured_estimate_and_continue_automatically",
+        "record_actual_runtime_and_use_saved_or_fixed_training_batch_32",
+        "use_saved_or_fixed_evaluation_batch_600_and_full_baseline",
+        "continue_without_pilots_or_runtime_forecast",
         "train_5_continuous_mixtures_through_160k_with_25_retained_evaluated_prefixes",
         "audit_hashes_points_predictions_and_download_outputs",
     ]
@@ -155,7 +155,7 @@ def _build(student):
                else "external_teacher.py run")
     if schedule.is_forked():
         stages[-2] = "train_5_shared_trunks_and_15_isolated_40k_cooldowns_with_15_evaluated_endpoints"
-        command = f"external_teacher.py --student {student} --grid-recipe fork320 run"
+        command = f"external_teacher.py --student {student} --grid-recipe {schedule.recipe()} run"
     result = {
         "status": "implemented_gpu_validation_required",
         "operation": "read-only plan; no downloads, ML imports, CUDA, training, setup or writes",
@@ -168,7 +168,8 @@ def _build(student):
         "grid_trajectories": trajectories,
         "campaign": schedule.campaign(),
         "execution": {"command": command, "manual_stage_or_pilot_commands": False,
-                      "manual_approval_pauses": False, "automatic_calibration": True},
+                       "manual_approval_pauses": False, "automatic_calibration": False,
+                       "runtime_forecast": False},
         "development": {"smoke_command": "external_teacher.py dev-smoke", "included_in_standard_run": False},
         "grid_totals": {"cells": len(cells), "training_trajectories": len(trajectories), **{
             key: sum(item[key] for item in trajectories) for key in
@@ -178,6 +179,8 @@ def _build(student):
                    "No GPU compatibility/quality claim is made by this plan: the real run enforces validation "
                     "and technical integrity checks before training. Explicit run authorizes the full experiment.",
     }
+    from gridlib.batchpolicy import plan as batch_plan
+    result["batch_policy"] = batch_plan()
     if schedule.is_forked():
         from gridlib.fork_schedule import tasks
         runtime_tasks = tasks()
@@ -224,7 +227,7 @@ def _build(student):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--student", choices=STUDENT_MODES, default="restored")
-    parser.add_argument("--grid-recipe", choices=("auto", "fork320", "legacy160"), default="auto")
+    parser.add_argument("--grid-recipe", choices=schedule.RECIPE_CHOICES, default="auto")
     parser.add_argument("--grid-work", type=Path, default=Path(os.environ.get("GKD_WORK", "external-grid")))
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()

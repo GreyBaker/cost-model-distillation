@@ -12,7 +12,7 @@ from .shared import atomic_json, read_json, sha256
 from .engine import append
 from .recovery import (CudaOOM, OOM_EXIT_CODE, evaluation_microbatch, evaluation_path,
                         evaluation_initial, lower, train_with_recovery)
-from . import evalpilot
+from . import batchpolicy
 from . import schedule
 from sftlib.console import message, output as display, run_logged
 
@@ -81,6 +81,9 @@ def saved_pilot(root):
     for entry in pilot["result_files"]:
         if sha256(Path(entry["path"])) != entry["sha256"]:
             raise ValueError("Saved pilot result changed")
+    if pilot.get("mode") == batchpolicy.MODE:
+        if pilot != batchpolicy.training_record(root, pilot["selected"]["runtime"]):
+            raise ValueError("Fixed training selection differs from recorded batch policy")
     return pilot["selected"]
 
 
@@ -140,44 +143,32 @@ def check_completed_training(root, bound, item, selected):
     return True
 
 
-def calibrate(root, bound, runner):
-    """Automatic once-only fit/batching discovery; cached pilot files keep their identities."""
+def prepare_runtime(root, bound, runner):
+    """Record real runtime and select saved/fixed batches, without running pilots."""
     schedule.require_design(bound)
     if not runner.call("runtime", "shared"):
         return None
     runtime = read_json(root / "runtime.json")
-    request = {"binding_sha256": sha256(root / "binding.json"), "runtime": runtime}
-    request_path = root / "pilot_request.json"
-    if request_path.exists() and read_json(request_path) != request:
-        raise ValueError("Calibration hardware/software/inputs changed; use a new grid directory")
-    atomic_json(request_path, request)
     if (root / "pilot.json").exists():
         selected = saved_pilot(root)
         if selected["runtime"] != runtime:
-            raise ValueError("Saved calibration is not applicable to the current GPU/software")
-        message(f"Reusing fit calibration: microbatch {selected['microbatch']}")
+            raise ValueError("Saved batch selection is not applicable to the current GPU/software")
+        message(f"Reusing immutable batch selection: training microbatch {selected['microbatch']}")
     else:
-        results, files = [], []
-        for size in bound["settings"]["pilot_microbatches"]:
-            for online in (False, True):
-                output = root / "pilots" / f"mb{size:02d}_{'on' if online else 'off'}.json"
-                if not output.exists():
-                    if not runner.call("pilot", "shared", "--microbatch", size, "--online", int(online),
-                                       "--output", output):
-                        return None
-                result = read_json(output)
-                if (result["microbatch"] != size or result["online"] != online
-                        or result["binding_sha256"] != request["binding_sha256"]
-                        or (result.get("runtime") is not None and result["runtime"] != runtime)
-                        or result["status"] not in ("pass", "oom", "headroom")):
-                    raise ValueError("Invalid or foreign calibration result")
-                results.append(result)
-                files.append({"path": str(output), "sha256": sha256(output)})
-        selected = reporting.select_pilot(results, bound["settings"]["pilot_microbatches"])
-        atomic_json(root / "pilot.json", {"binding_sha256": request["binding_sha256"],
-                    "selected": selected, "result_files": files})
-    if not evalpilot.ensure(root, bound, selected, runner):
-        return None
+        # Preserve partial historical pilot files, but do not resume their GPU
+        # search or pretend that this invocation made their measurements.
+        if (list((root / "trajectories").glob("*/run.json"))
+                or list((root / "cooldowns").glob("*/run.json"))):
+            raise ValueError("Existing training requires its original batch-selection identity")
+        request_path = root / "pilot_request.json"
+        if (request_path.exists() and read_json(request_path) !=
+                {"binding_sha256": sha256(root / "binding.json"), "runtime": runtime}):
+            raise ValueError("Saved runtime request differs from current GPU/software/inputs")
+        atomic_json(root / "pilot.json", batchpolicy.training_record(root, runtime))
+        selected = saved_pilot(root)
+    batchpolicy.ensure_evaluation(root, bound, selected)
+    message("Batch policy: fixed historical defaults 32 training / 600 evaluation; "
+            "existing selections and OOM reductions are retained. No pilots or runtime forecast.")
     if not ensure_evaluation(root, bound, None, selected, runner):
         return None
     return selected
@@ -188,13 +179,10 @@ def run(root, bound, settings_path, end_points=schedule.DEFAULT_END_POINTS):
     from sftlib.sequence import ChildStop
     with ChildStop() as stop:
         runner = Runner(root, bound["inputs"]["sft_work"], settings_path, stop, end_points)
-        selected = calibrate(root, bound, runner)
+        selected = prepare_runtime(root, bound, runner)
         if selected is None or stop.requested:
-            atomic_json(root / "status.json", {"status": "paused", "operation": "automatic calibration"})
+            atomic_json(root / "status.json", {"status": "paused", "operation": "runtime and batch selection"})
             return
-        forecast = reporting.estimate(root, selected, bound["settings"], end_points)
-        atomic_json(root / "estimate.json", forecast)
-        display(forecast, "Grid runtime estimate (informational; run authorizes execution)")
         run_trajectories(root, bound, selected, runner, stop, end_points)
         status = read_json(root / "status.json")
         if stop.requested:

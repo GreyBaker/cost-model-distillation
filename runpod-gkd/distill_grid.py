@@ -22,17 +22,17 @@ def main():
 
 def _main():
     # Resolve recipe before importing controllers whose default endpoints depend
-    # on it. Fresh roots use fork320; historical bindings select legacy160.
+    # on it. Fresh roots use fork320 v2; auto preserves v1 and legacy160.
     selection = argparse.ArgumentParser(add_help=False)
     selection.add_argument("--work-dir", type=Path, default=Path(os.environ.get("GKD_WORK", "work")))
-    selection.add_argument("--recipe", choices=("auto", "fork320", "legacy160"), default="auto")
+    selection.add_argument("--recipe", choices=schedule.RECIPE_CHOICES, default="auto")
     requested, _ = selection.parse_known_args()
     schedule.configure(requested.recipe, requested.work_dir.expanduser().resolve())
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--skip-model-verification", action="store_true",
                         help="Trust completed canonical model weight files; training checkpoints remain fully verified")
-    parser.add_argument("--recipe", choices=("auto", "fork320", "legacy160"), default="auto",
-                        help="Fresh roots default to fork320; auto preserves an existing binding's recipe")
+    parser.add_argument("--recipe", choices=schedule.RECIPE_CHOICES, default="auto",
+                        help="Fresh fork320 uses on=1.8 v2; auto preserves on=1.3 fork320-v1 and legacy160")
     parser.add_argument("--work-dir", type=Path, default=Path(os.environ.get("GKD_WORK", "work")))
     parser.add_argument("--sft-work", type=Path, default=Path(os.environ.get("SFT_WORK", "../runpod-sft/work")))
     parser.add_argument("--settings", type=Path, default=policy.ROOT / "settings.json")
@@ -42,8 +42,8 @@ def _main():
                         help="Active endpoint within the selected immutable recipe")
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("plan", help="Read-only grid/count/runtime scenarios; no ML imports")
-    commands.add_parser("estimate", help="Read-only measured full-grid estimate from saved pilot/baseline")
-    run = commands.add_parser("run", help="ON POD: automatically bind, calibrate, validate, train/resume and audit")
+    commands.add_parser("estimate", help="DEPRECATED: read-only forecast for historical measured pilots only")
+    run = commands.add_parser("run", help="ON POD: bind, use saved/fixed batches, validate, train/resume and audit; no pilots/forecast")
     run.add_argument("--accept-estimate", action="store_true", help=argparse.SUPPRESS)
     commands.add_parser("summary", help="Write JSON/CSV/Markdown summary without ML imports")
     commands.add_parser("audit", help="Offline final-grid hashes/counts/coverage audit; no ML imports")
@@ -60,6 +60,7 @@ def _main():
     operation = args.command or "plan"
     settings = policy.settings(args.settings)
     if operation == "plan":
+        schedule.validate_root(args.work_dir.expanduser().resolve(), allow_new=True)
         display({**policy.plan(args.end_points), "settings": settings}, "Point-budget GKD plan", args.json)
         return
     root, sft_work = args.work_dir.resolve(), args.sft_work.resolve()
@@ -78,7 +79,11 @@ def _main():
         from gridlib.reporting import estimate
         # Read only: no locks/directories/files are created and no CUDA is touched.
         bound = binding(root, sft_work, settings, full=False)
-        display(estimate(root, saved_pilot(root), settings, args.end_points), "Grid runtime estimate", args.json)
+        chosen = saved_pilot(root)
+        from gridlib.batchpolicy import MODE
+        if chosen.get("mode") == MODE:
+            raise ValueError("Runtime estimator deprecated: fixed batch selections have no pilot timings. Use summary.")
+        display(estimate(root, chosen, settings, args.end_points), "Historical grid runtime estimate (deprecated)", args.json)
         return
     lock_name = ".worker.lock" if operation.startswith("_") else ".controller.lock"
     with RunLock(root / lock_name):
