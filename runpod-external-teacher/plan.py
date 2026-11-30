@@ -196,7 +196,7 @@ def _build(student):
             totals["updates"] += end["step"] - start["step"]
             for key in ("on_policy_examples", "off_policy_examples"):
                 totals[key] += end[key] - start[key]
-        totals["points"] = totals["points_ticks"] / 10
+        totals["points"] = totals["points_ticks"] / schedule.DESIGN["point_ticks"]["per_point"]
         result["grid_recipe"] = schedule.recipe()
         result["grid_training_tasks"] = runtime_tasks
         result["grid_totals"] = {

@@ -10,7 +10,7 @@ FINAL_POINTS = DEFAULT_END_POINTS = 320_000
 EVALUATION_POINTS = (80_000, 160_000, FINAL_POINTS)
 RECOVERY_POINTS = 5_000
 PERCENTAGES = (0, 25, 50, 75, 100)
-TICKS_PER_POINT = 10
+TICKS_PER_POINT = 100
 COOLDOWN_POINTS = 40_000
 TRUNK_POINTS = 280_000
 V1_DESIGN = {
@@ -25,16 +25,18 @@ V1_DESIGN = {
     "fork_policy": "restore_model_optimizer_cursor_and_all_rng_from_immutable_trunk_fork",
 }
 V2_DESIGN = {**V1_DESIGN, "kind": "shared-trunk-forked-cooldown-320k-v2",
-             "point_ticks": {"per_point": 10, "off_policy_example": 10, "on_policy_example": 18}}
+             "point_ticks": {"per_point": 100, "off_policy_example": 100, "on_policy_example": 122}}
 DESIGN = V2_DESIGN
 
 
 def configure_version(version):
     """Switch process-local accounting, never reinterpret an existing binding."""
-    global DESIGN
-    if version not in (1, 2):
+    global DESIGN, TICKS_PER_POINT
+    designs = {1: V1_DESIGN, 2: V2_DESIGN}
+    if version not in designs:
         raise ValueError("Unknown fork320 point-policy version")
-    DESIGN = V1_DESIGN if version == 1 else V2_DESIGN
+    DESIGN = designs[version]
+    TICKS_PER_POINT = DESIGN["point_ticks"]["per_point"]
     # Percent-only caches must not leak a previous version's counts/steps.
     boundaries.cache_clear()
     boundary_steps.cache_clear()
@@ -45,7 +47,7 @@ def require_design(bound):
         ratio = DESIGN["point_ticks"]["on_policy_example"] / TICKS_PER_POINT
         raise ValueError(f"This is {DESIGN['kind']} (off=1/on={ratio}, 16K warmup, 40K cooldown). "
                          "Use a NEW grid directory; historical checkpoints cannot be relabeled. "
-                         "Use auto to resume an existing 1.3 fork320-v1 grid unchanged.")
+                         "Use auto to resume an existing grid under its original point policy.")
 
 
 def validate_root(root, *, allow_new=False):

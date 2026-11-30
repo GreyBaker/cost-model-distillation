@@ -267,7 +267,8 @@ def configure(name="auto", root=None):
             globals()[key] = getattr(fork_schedule, key)
         policy.PROTOCOL.update(
             point_costs={"off_policy_example": 1,
-                         "on_policy_example": fork_schedule.DESIGN["point_ticks"]["on_policy_example"] / 10},
+                         "on_policy_example": (fork_schedule.DESIGN["point_ticks"]["on_policy_example"]
+                                               / fork_schedule.TICKS_PER_POINT)},
             lr_schedule="shared_16k_warmup_plateau_then_branch_40k_linear_cooldown")
     else:
         globals().update(_legacy_constants)

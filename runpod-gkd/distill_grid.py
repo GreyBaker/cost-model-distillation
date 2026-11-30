@@ -32,7 +32,7 @@ def _main():
     parser.add_argument("--skip-model-verification", action="store_true",
                         help="Trust completed canonical model weight files; training checkpoints remain fully verified")
     parser.add_argument("--recipe", choices=schedule.RECIPE_CHOICES, default="auto",
-                        help="Fresh fork320 uses on=1.8 v2; auto preserves on=1.3 fork320-v1 and legacy160")
+                        help="Fresh fork320 uses on=1.22 v2; auto preserves on=1.3 fork320-v1 and legacy160")
     parser.add_argument("--work-dir", type=Path, default=Path(os.environ.get("GKD_WORK", "work")))
     parser.add_argument("--sft-work", type=Path, default=Path(os.environ.get("SFT_WORK", "../runpod-sft/work")))
     parser.add_argument("--settings", type=Path, default=policy.ROOT / "settings.json")
