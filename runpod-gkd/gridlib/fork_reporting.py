@@ -1,7 +1,8 @@
-"""Model-free reporting for shared trunks and independently cooled endpoints.
+"""Model-free tick-task reporting for historical forks or independent cells.
 
 Endpoint accounting describes a path; campaign accounting describes work actually
-committed by each task. In particular, endpoint path times must never be summed.
+committed by each task. Historical fork endpoint paths must never be summed;
+independent-cell paths have no inherited prefix and can be summed.
 """
 from __future__ import annotations
 
@@ -70,10 +71,15 @@ def _events(directory):
             for event in records(path) if isinstance(event, dict)]
 
 
-def summary(root, end_points=320_000):
+def summary(root, end_points=320_000, *, task_schedule=schedule):
     """Write display-only metadata reports; checkpoint audits belong elsewhere."""
+    schedule = task_schedule
+    independent = schedule.DESIGN["kind"] == "independent-batch-gkd-cooldown-320k-v2"
     root = Path(root)
-    _validate_root(root)
+    if independent:
+        schedule.validate_root(root)
+    else:
+        _validate_root(root)
     scope = schedule.campaign(end_points)
     stages = [row for row in records(root / "stages.jsonl") if isinstance(row, dict)]
     baseline_metrics, _ = _evaluation(root / "baseline")
@@ -112,7 +118,8 @@ def summary(root, end_points=320_000):
         # safely turn it into an incremental campaign cost during startup.
         if task["kind"] == "cooldown" and not isinstance(parent.get("accounting"), dict):
             continue
-        parent_seconds = _seconds(parent.get("accounting", {}).get("training_seconds"))
+        parent_seconds = (_seconds(parent.get("accounting", {}).get("training_seconds"))
+                          if task["kind"] == "cooldown" else 0.0)
         committed += max(0.0, _seconds(latest["training_seconds"]) - parent_seconds)
 
     rows = []
@@ -129,7 +136,7 @@ def summary(root, end_points=320_000):
         microbatch = (metadata.get("execution_config") or {}).get("microbatch",
                                                                  config.get("microbatch"))
         start_step = item["start_step"]
-        trunk_events = task_data[item["trajectory_id"]][2]
+        trunk_events = [] if independent else task_data[item["trajectory_id"]][2]
         events = [event for event in trunk_events if event.get("step", 0) <= start_step]
         events += [event for event in branch_events
                    if event.get("step", 0) <= item["updates"]]
@@ -157,7 +164,7 @@ def summary(root, end_points=320_000):
         row = {
             "cell": item["id"], "task_id": item["task_id"],
             "trajectory_id": item["trajectory_id"],
-            "parent_fork_points": item["start_points"],
+            "parent_fork_points": None if independent else item["start_points"],
             "on_policy_percent": item["on_policy_percent"],
             "budget_points": item["budget_points"], "planned_points": item["points"],
             "unspent_points": item["unspent_points"], "status": status,
@@ -181,6 +188,11 @@ def summary(root, end_points=320_000):
             "rouge2_minus_sft": None if r2 is None or baseline_r2 is None else r2 - baseline_r2,
             "rougeL": evaluation.get("scores", {}).get("rougeL"),
         }
+        if independent:
+            row["online_batch_probability"] = item["on_policy_percent"] / 100
+            on = training.get("on_policy_examples", 0)
+            off = training.get("off_policy_examples", 0)
+            row["realized_online_example_fraction"] = on / (on + off) if on + off else None
         rows.append(row)
 
     finished_logs = {event["log"] for event in stages if "log" in event}
@@ -190,6 +202,8 @@ def summary(root, end_points=320_000):
     complete_trajectories = sum(
         all(row["status"] == "complete" for row in rows if row["on_policy_percent"] == percent)
         for percent in schedule.PERCENTAGES)
+    if independent:
+        complete_trajectories = complete
     result = {
         "rows": rows, "baseline": baseline,
         "training_design": schedule.DESIGN, "campaign": scope,
@@ -229,6 +243,21 @@ def summary(root, end_points=320_000):
             "leave unmeasured stages. Status is a metadata display, not a checkpoint/hash audit."
         ),
     }
+    if independent:
+        result["time_accounting"] = (
+            "Each endpoint is a separate zero-start training cell; no shared training prefixes. "
+            "Online percentages are whole-update selection probabilities, not exact example quotas. "
+            "Endpoint committed update times may be summed across distinct cells. "
+            "committed_training_seconds counts each cell's newest summary or permanent snapshot once, "
+            "including saved cells outside the active endpoint scope. "
+            "training_seconds is synchronized committed update time including generation/scoring/backward; "
+            "recorded_update_seconds_including_replay also includes logged uncommitted/replayed updates. "
+            "Row training_wall_seconds covers that cell's recorded training attempts. Stage wall includes "
+            "initialization/checkpoint/evaluation and failed attempts. Shared baseline/runtime overhead is "
+            "separate; evaluation_pilot_wall_seconds is a component, not an additional cost. "
+            "Killed controllers may leave unmeasured stages. None of these is actual billing. "
+            "Status is a metadata display, not a checkpoint/hash audit."
+        )
     atomic_json(root / "summary.json", result)
     buffer = io.StringIO(newline="")
     writer = csv.DictWriter(buffer, fieldnames=list(rows[0]))
@@ -240,15 +269,19 @@ def summary(root, end_points=320_000):
         return "—" if value is None else f"{value / divisor:.3f}"
 
     lines = [
-        "# Forked-cooldown GKD results", "",
+        "# Independent-cell GKD results" if independent else "# Forked-cooldown GKD results", "",
         f"Active endpoint: {end_points:,} nominal points; {complete}/{len(rows)} evaluations complete.",
-        "Each endpoint has an independent 40K cooldown from an immutable shared-trunk fork.", "",
+        ("Every mixture × budget cell starts from the original student at step zero."
+         if independent else
+         "Each endpoint has an independent 40K cooldown from an immutable shared-trunk fork."), "",
         f"Common SFT baseline R2: **{show(baseline['scores'].get('rouge2'))}**; "
         f"validation minutes: {show(baseline['evaluation_seconds'], 60)}. "
         "Prior SFT training is not charged to GKD.", "",
         f"Campaign committed training minutes (no shared-prefix double counting): "
         f"**{show(committed, 60)}**.", "",
-        "| Cell | Status | R2 | Path training min | Eval min | Branch/eval stage wall min |",
+        ("| Cell | Status | R2 | Cell training min | Eval min | Cell/eval stage wall min |"
+         if independent else
+         "| Cell | Status | R2 | Path training min | Eval min | Branch/eval stage wall min |"),
         "| --- | --- | ---: | ---: | ---: | ---: |",
     ]
     lines.extend(

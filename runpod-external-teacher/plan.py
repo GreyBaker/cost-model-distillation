@@ -96,16 +96,19 @@ def grid_cells(grid):
     return schedule.active_milestones(grid["default_end_points"])
 
 
-def build(student="restored", *, recipe="legacy160", grid_work=None):
+def build(student="restored", *, recipe="legacy160", grid_work=None, settings_path=None):
     """Direct callers retain the legacy plan; CLI callers explicitly request auto."""
     previous = schedule.recipe()
+    from gridlib import policy
+    previous_seed = (schedule.trajectory(0)["selection_seed"] - 3) if schedule.is_independent() else None
     try:
-        schedule.configure(recipe, None if grid_work is None else Path(grid_work).expanduser().resolve())
+        seed = policy.settings(settings_path)["seed"] if settings_path is not None else None
+        schedule.configure(recipe, None if grid_work is None else Path(grid_work).expanduser().resolve(), seed=seed)
         if grid_work is not None:
             schedule.validate_root(Path(grid_work).expanduser().resolve(), allow_new=True)
         return _build(student)
     finally:
-        schedule.configure(previous)
+        schedule.configure(previous, seed=previous_seed)
 
 
 def _build(student):
@@ -144,8 +147,8 @@ def _build(student):
         "train_5_continuous_mixtures_through_160k_with_25_retained_evaluated_prefixes",
         "audit_hashes_points_predictions_and_download_outputs",
     ]
-    cells = schedule.active_milestones() if schedule.is_forked() else grid_cells(scheme["grid"])
-    trajectories = (schedule.trajectories() if schedule.is_forked() else
+    cells = schedule.active_milestones() if schedule.uses_tick_tasks() else grid_cells(scheme["grid"])
+    trajectories = (schedule.trajectories() if schedule.uses_tick_tasks() else
                     [schedule.milestone(percent, schedule.DEFAULT_END_POINTS) for percent in schedule.PERCENTAGES])
     selected = locked["models"][label] if label is not None else {
         "kind": "restored_local_sft", "source": scheme["storage"]["restored_student_source"],
@@ -156,6 +159,9 @@ def _build(student):
     if schedule.is_forked():
         stages[-2] = "train_5_shared_trunks_and_15_isolated_40k_cooldowns_with_15_evaluated_endpoints"
         command = f"external_teacher.py --student {student} --grid-recipe {schedule.recipe()} run"
+    elif schedule.is_independent():
+        stages[-2] = "train_15_independent_mixture_budget_cells_from_original_student_at_step_zero"
+        command = f"external_teacher.py --student {student} --grid-recipe independent320 run"
     result = {
         "status": "implemented_gpu_validation_required",
         "operation": "read-only plan; no downloads, ML imports, CUDA, training, setup or writes",
@@ -181,9 +187,12 @@ def _build(student):
     }
     from gridlib.batchpolicy import plan as batch_plan
     result["batch_policy"] = batch_plan()
-    if schedule.is_forked():
-        from gridlib.fork_schedule import tasks
-        runtime_tasks = tasks()
+    if schedule.uses_tick_tasks():
+        if schedule.is_independent():
+            runtime_tasks = schedule.trajectories()
+        else:
+            from gridlib.fork_schedule import tasks
+            runtime_tasks = tasks()
         # Endpoint counters include the inherited prefix. Count only work
         # actually executed by each task, never the prefix again per branch.
         totals = {key: 0 for key in ("points_ticks", "examples", "on_policy_examples",
@@ -199,12 +208,19 @@ def _build(student):
         totals["points"] = totals["points_ticks"] / schedule.DESIGN["point_ticks"]["per_point"]
         result["grid_recipe"] = schedule.recipe()
         result["grid_training_tasks"] = runtime_tasks
+        if schedule.is_independent():
+            result["batch_selection"] = {
+                "unit": "entire optimizer update including all accumulation microbatches",
+                "policy": "one independent Bernoulli draw per update",
+                "count_basis": schedule.plan()["count_basis"],
+                "warning": "Percentages are selection probabilities, not exact finite-run example fractions.",
+            }
         result["grid_totals"] = {
             "cells": len(cells), "training_trajectories": len(trajectories),
             "training_tasks": len(runtime_tasks), **totals,
             "executed_nominal_points": schedule.plan()["total_executed_nominal_points"],
         }
-        fork_count = len(schedule.PERCENTAGES) * len(schedule.DESIGN["fork_points"])
+        fork_count = len(schedule.PERCENTAGES) * len(schedule.DESIGN.get("fork_points", []))
         result["storage"] = {
             "permanent_full_state_trunk_forks": fork_count,
             "permanent_full_state_evaluated_endpoints": len(cells),

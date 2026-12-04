@@ -49,6 +49,9 @@ def prediction_audit(output, expected=None, expected_n=VALIDATION_N):
 
 
 def audit(root, bound, end_points=schedule.DEFAULT_END_POINTS):
+    if schedule.is_independent():
+        from .independent_audit import audit as cell_audit
+        return cell_audit(root, bound, end_points)
     if schedule.is_forked():
         from .fork_audit import audit as fork_audit
         return fork_audit(root, bound, end_points)

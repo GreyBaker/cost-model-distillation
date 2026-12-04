@@ -1,4 +1,4 @@
-"""Full-state trunk/fork execution. A cooled model can never advance the trunk."""
+"""Full-state tick-task execution: historical forks or independent zero-start cells."""
 from __future__ import annotations
 
 import math
@@ -17,6 +17,14 @@ from .shared import (Cursor, atomic_json, checkpoints, check_space, read_json, s
 from sftlib.console import duration, message, progress
 
 
+def layout(task):
+    """Select immutable semantics from the task, not ambient process state."""
+    if task.get("training_design") == "independent-batch-gkd-cooldown-320k-v2":
+        from . import independent_schedule
+        return independent_schedule
+    return fs
+
+
 def config(bound, task, selected):
     return {"cell": task, "microbatch": selected["microbatch"],
             "settings": bound["settings"], "protocol": bound["protocol"]}
@@ -28,10 +36,11 @@ def signatures(root):
 
 
 def check_state(state, task):
+    fs = layout(task)
     fs.require_trajectory(task)
     step = state.get("step")
     if type(step) is not int or not task["start_step"] <= step <= task["updates"]:
-        raise ValueError("Saved update is outside this trunk/cooldown path")
+        raise ValueError("Saved update is outside this training task")
     if any(state.get(k) != value for k, value in fs.accounting(task, step).items()):
         raise ValueError("Saved tick/mixture/cursor accounting differs")
     for key in ("training_seconds", "source_tokens", "target_tokens"):
@@ -41,6 +50,7 @@ def check_state(state, task):
 
 
 def verify_run(root, bound, task, selected):
+    fs = layout(task)
     fs.require_design(bound)
     fs.require_trajectory(task)
     run = read_json(fs.training_directory(root, task) / "run.json")
@@ -49,7 +59,7 @@ def verify_run(root, bound, task, selected):
         raise ValueError("Task configuration/initialization/binding changed")
     expected = parent(root, bound, task, selected)
     if run.get("parent") != expected:
-        raise ValueError("Cooldown task no longer identifies its immutable trunk fork")
+        raise ValueError("Task parent differs from its required initialization")
     return run
 
 
@@ -69,7 +79,7 @@ def verify_fork(root, bound, percent, nominal, selected):
 
 
 def parent(root, bound, task, selected):
-    if task["kind"] == "trunk":
+    if task["kind"] in ("trunk", "cell"):
         return None
     checkpoint, record = verify_fork(root, bound, task["on_policy_percent"], task["start_points"], selected)
     return {"snapshot": str(checkpoint.parent / "snapshot.json"),
@@ -96,6 +106,7 @@ def _verify_snapshot(root, task, selected, owner, record, run, expected, step):
 
 
 def verify_snapshot(root, bound, item, selected):
+    fs = layout(item)
     fs.require_milestone(item)
     task = fs.branch(item["on_policy_percent"], item["budget_points"])
     run = verify_run(root, bound, task, selected)
@@ -105,6 +116,7 @@ def verify_snapshot(root, bound, item, selected):
 
 
 def latest_restart(root, bound, task, selected, *, full=True):
+    fs = layout(task)
     run_dir = fs.training_directory(root, task)
     if not (run_dir / "run.json").exists():
         if run_dir.exists() and any(run_dir.iterdir()):
@@ -153,6 +165,7 @@ def latest_restart(root, bound, task, selected, *, full=True):
 
 
 def _publish(root, bound, task, selected, checkpoint, state, owner, descriptor):
+    fs = layout(task)
     if (owner / "snapshot.json").exists():
         if task["kind"] == "trunk":
             verify_fork(root, bound, task["on_policy_percent"], descriptor["fork_points"], selected)
@@ -177,6 +190,7 @@ def _publish(root, bound, task, selected, checkpoint, state, owner, descriptor):
 
 
 def retain(root, bound, task, selected, checkpoint, state):
+    fs = layout(task)
     if task["kind"] == "trunk":
         for nominal in fs.DESIGN["fork_points"]:
             if state["step"] == fs.boundary(task["on_policy_percent"], nominal)[2]:
@@ -209,12 +223,16 @@ def initialize_run(run_dir, run):
 
 
 def train(root, bound, task, selected, session_updates=None, microbatch=None, until_points=None):
+    fs = layout(task)
     fs.require_design(bound)
     fs.require_trajectory(task)
     import torch
     from sftlib.training import StopRequest, seed, rng_state, restore_rng
     from . import backend
     settings = bound["settings"]
+    whole_batch = task["training_design"] == "independent-batch-gkd-cooldown-320k-v2"
+    if whole_batch and task["selection_seed"] != settings["seed"] + 3:
+        raise ValueError("Cell selection seed differs from bound settings")
     mb = selected["microbatch"] if microbatch is None else microbatch
     if type(mb) is not int or not 1 <= mb <= selected["microbatch"] or 32 % mb:
         raise ValueError("Invalid recovery microbatch")
@@ -222,6 +240,8 @@ def train(root, bound, task, selected, session_updates=None, microbatch=None, un
     target_step = fs.boundary(task["on_policy_percent"], nominal)[2]
     if not task["start_step"] <= target_step <= task["updates"]:
         raise ValueError("Training target is outside the task")
+    if task["kind"] == "cell" and nominal != task["budget_points"]:
+        raise ValueError("An independent cell trains only toward its own endpoint")
     if task["kind"] == "trunk" and nominal not in fs.DESIGN["fork_points"]:
         raise ValueError("Trunk stops only at immutable fork boundaries")
     run_dir = fs.training_directory(root, task)
@@ -256,6 +276,7 @@ def train(root, bound, task, selected, session_updates=None, microbatch=None, un
     state = {**new_state(), "points_ticks": 0}
     cursor = Cursor(len(datasets["train"]), settings["data_seed"])
     branch_rng = random.Random(settings["seed"] + 2)
+    selection_rng = random.Random(task["selection_seed"]) if whole_batch else None
     inherited = marker is not None and marker["run_id"] != run["run_id"]
     if checkpoint is not None:
         loaded = torch.load(checkpoint / "training_state.pt", map_location="cpu", weights_only=True)
@@ -276,6 +297,10 @@ def train(root, bound, task, selected, session_updates=None, microbatch=None, un
             raise ValueError("Cooldown did not inherit its exact recorded trunk state")
         cursor.position = state["cursor"]
         branch_rng.setstate(loaded["branch_rng"])
+        if whole_batch:
+            if loaded.get("selection_rng") != fs.selection_state(task, state["step"]):
+                raise ValueError("Saved whole-batch selection RNG differs from committed update count")
+            selection_rng.setstate(loaded["selection_rng"])
         # Restore AFTER model/optimizer loading and seed setup.
         restore_rng(loaded["rng"])
         del loaded
@@ -297,6 +322,7 @@ def train(root, bound, task, selected, session_updates=None, microbatch=None, un
             checkpoint = checkpoints.save(run_dir, student, tokenizer, {
                 "step": state["step"], "accounting": dict(state), "optimizer": opt.state_dict(),
                 "rng": rng_state(), "branch_rng": branch_rng.getstate(),
+                **({"selection_rng": selection_rng.getstate()} if whole_batch else {}),
                 "execution_config": {**value, "microbatch": mb}}, reason)
             last_saved = state["step"]
             append(session, {"event": "checkpoint", "step": last_saved, "seconds": time.monotonic() - before})
@@ -316,21 +342,40 @@ def train(root, bound, task, selected, session_updates=None, microbatch=None, un
                 torch.cuda.synchronize(device)
                 before = time.monotonic()
                 rows = [datasets["train"][i] for i in cursor.take(spec["examples"])]
-                flags = [True] * spec["on"] + [False] * spec["off"]
-                branch_rng.shuffle(flags)
-                batches = chunks(rows, flags, mb, branch_rng)
+                if whole_batch:
+                    online = selection_rng.random() < task["on_policy_percent"] / 100
+                    if online != spec["online"]:
+                        raise ValueError("Whole-batch draw differs from the seeded accounting schedule")
+                    batches = [(online, rows[i:i + mb]) for i in range(0, len(rows), mb)]
+                else:
+                    flags = [True] * spec["on"] + [False] * spec["off"]
+                    branch_rng.shuffle(flags)
+                    batches = chunks(rows, flags, mb, branch_rng)
                 rate = settings["learning_rate"] * fs.lr_factor(task, state["points_ticks"], spec["points_ticks"])
                 for group in opt.param_groups:
                     group["lr"] = rate
                 result = backend.update(student, teacher, tokenizer, opt, batches, len(rows), device)
                 torch.cuda.synchronize(device)
                 result["training_seconds"] = time.monotonic() - before
-                state.update(fs.accounting(task, state["step"] + 1))
+                if whole_batch:
+                    # Charge the batch actually executed, not the expected
+                    # mixture price. check_state then independently replays the
+                    # seeded schedule to verify these cumulative counters.
+                    ticks = len(rows) * fs.example_ticks(online)
+                    state.update(
+                        step=state["step"] + 1, cursor=state["cursor"] + len(rows),
+                        points_ticks=state["points_ticks"] + ticks,
+                        points=(state["points_ticks"] + ticks) / fs.TICKS_PER_POINT,
+                        on_policy_examples=state["on_policy_examples"] + (len(rows) if online else 0),
+                        off_policy_examples=state["off_policy_examples"] + (0 if online else len(rows)))
+                else:
+                    state.update(fs.accounting(task, state["step"] + 1))
                 for key in ("training_seconds", "source_tokens", "target_tokens"):
                     state[key] += result[key]
                 check_state(state, task)
                 append(session, {"event": "update", "step": state["step"], "points": state["points"],
                                  "points_ticks": state["points_ticks"], "on": spec["on"], "off": spec["off"],
+                                 **({"online": spec["online"]} if whole_batch else {}),
                                  "learning_rate": rate, "microbatch": mb, "microbatches": len(batches), **result})
                 bar.set_postfix(loss=f"{result['loss']:.4f}", lr=f"{rate:.2g}",
                                 train=duration(state["training_seconds"]), refresh=False)

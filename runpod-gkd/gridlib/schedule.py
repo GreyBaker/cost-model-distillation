@@ -1,4 +1,4 @@
-"""The only supported grid: continuous mixtures with immutable point milestones."""
+"""Historical continuous160 recipe and immutable grid-recipe dispatch."""
 from __future__ import annotations
 
 from bisect import bisect_left
@@ -220,7 +220,7 @@ _legacy_functions = {name: globals()[name] for name in (
     "active_milestones", "campaign", "training_directory", "evaluation_directory", "plan")}
 _recipe = "legacy160"
 _legacy_protocol = None
-RECIPE_CHOICES = ("auto", "fork320", "fork320-v1", "legacy160")
+RECIPE_CHOICES = ("auto", "independent320", "fork320", "fork320-v1", "legacy160")
 
 
 def recipe():
@@ -228,10 +228,18 @@ def recipe():
 
 
 def is_forked():
-    return _recipe in ("fork320", "fork320-v1")
+    return _recipe == "fork320"
 
 
-def configure(name="auto", root=None):
+def is_independent():
+    return _recipe == "independent320"
+
+
+def uses_tick_tasks():
+    return is_forked() or is_independent()
+
+
+def configure(name="auto", root=None, *, seed=None):
     """No ML imports, writes, migrations or inference of a new recipe for old work."""
     global _recipe, _legacy_protocol
     from . import policy
@@ -246,30 +254,48 @@ def configure(name="auto", root=None):
             if kind == LEGACY_DESIGN["kind"]:
                 name = "legacy160"
             elif kind == "shared-trunk-forked-cooldown-320k-v1":
-                name = "fork320-v1"
-            elif kind == "shared-trunk-forked-cooldown-320k-v2":
                 name = "fork320"
+            elif kind in ("independent-cells-cooldown-320k-v1", "independent-batch-gkd-cooldown-320k-v1",
+                          "independent-batch-gkd-cooldown-320k-v2"):
+                name = "independent320"
             else:
                 raise ValueError("Unknown saved training recipe; long-horizon checkpoints cannot be relabeled. "
                                  "Preserve this directory and use a NEW grid directory.")
         else:
-            name = "fork320"
+            name = "independent320"
     if name not in RECIPE_CHOICES or name == "auto":
         raise ValueError("Unknown training recipe")
+    # Keep historical command lines working without retaining a second recipe.
+    name = "fork320" if name == "fork320-v1" else name
     _recipe = name
     import copy
     policy.PROTOCOL.clear()
     policy.PROTOCOL.update(copy.deepcopy(_legacy_protocol))
-    if is_forked():
-        from . import fork_schedule
-        fork_schedule.configure_version(1 if name == "fork320-v1" else 2)
+    if uses_tick_tasks():
+        if is_independent():
+            from . import independent_schedule as selected_schedule
+            if root is not None and (root / "binding.json").is_file():
+                from .shared import read_json
+                saved_seed = read_json(root / "binding.json").get("settings", {}).get("seed")
+                if saved_seed is not None:
+                    if seed is not None and seed != saved_seed:
+                        raise ValueError("Bound GKD selection/settings seed changed; use the original settings "
+                                         "or a NEW grid directory")
+                    seed = saved_seed
+            selected_schedule.set_seed(17 if seed is None else seed)
+        else:
+            from . import fork_schedule as selected_schedule
         for key in _legacy_constants:
-            globals()[key] = getattr(fork_schedule, key)
+            globals()[key] = getattr(selected_schedule, key)
         policy.PROTOCOL.update(
             point_costs={"off_policy_example": 1,
-                         "on_policy_example": (fork_schedule.DESIGN["point_ticks"]["on_policy_example"]
-                                               / fork_schedule.TICKS_PER_POINT)},
-            lr_schedule="shared_16k_warmup_plateau_then_branch_40k_linear_cooldown")
+                         "on_policy_example": (selected_schedule.DESIGN["point_ticks"]["on_policy_example"]
+                                               / selected_schedule.TICKS_PER_POINT)},
+            lr_schedule=("independent_cell_16k_warmup_plateau_then_40k_linear_cooldown"
+                         if is_independent() else
+                         "shared_16k_warmup_plateau_then_branch_40k_linear_cooldown"))
+        if is_independent():
+            policy.PROTOCOL["mixture"] = "bernoulli_whole_batch_each_optimizer_update"
     else:
         globals().update(_legacy_constants)
     return name
@@ -277,9 +303,12 @@ def configure(name="auto", root=None):
 
 def _dispatch(name):
     def call(*args, **kwargs):
-        if is_forked():
-            from . import fork_schedule
-            return getattr(fork_schedule, name)(*args, **kwargs)
+        if uses_tick_tasks():
+            if is_independent():
+                from . import independent_schedule as selected_schedule
+            else:
+                from . import fork_schedule as selected_schedule
+            return getattr(selected_schedule, name)(*args, **kwargs)
         return _legacy_functions[name](*args, **kwargs)
     call.__name__ = name
     return call

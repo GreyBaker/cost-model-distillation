@@ -29,8 +29,9 @@ def _main():
     parser.add_argument("--pod-disk", type=Path, default=os.environ.get("POD_DISK"))
     parser.add_argument("--work-dir", type=Path, default=Path(os.environ.get("EXTERNAL_WORK", "external-work")))
     parser.add_argument("--grid-work", type=Path, default=Path(os.environ.get("GKD_WORK", "external-grid")))
-    parser.add_argument("--grid-recipe", choices=("auto", "fork320", "fork320-v1", "legacy160"), default="auto",
-                        help="Fresh fork320 uses on=1.22 v2; auto preserves on=1.3 fork320-v1 and legacy160")
+    parser.add_argument("--grid-recipe", choices=("auto", "independent320", "fork320", "fork320-v1", "legacy160"), default="auto",
+                        help="Fresh auto uses independent320 (each cell from zero, off=1/on=1.2); "
+                             "auto preserves bound fork320/legacy160 runs")
     parser.add_argument("--student", choices=STUDENT_MODES, default="restored",
                         help="Explicit initialization: restored, public T5-small, weak FLAN-XSum, or classic pki")
     parser.add_argument("--restored-root", type=Path, default=os.environ.get("RESTORED_SFT"))
@@ -60,7 +61,7 @@ def _main():
     args = parser.parse_args()
     if args.command in (None, "plan"):
         from plan import build
-        result = build(args.student, recipe=args.grid_recipe, grid_work=args.grid_work)
+        result = build(args.student, recipe=args.grid_recipe, grid_work=args.grid_work, settings_path=args.settings)
         print(json.dumps(result, indent=2) if args.json else
               "\n".join([result["status"], *result["stages"], result["warning"]]))
         return

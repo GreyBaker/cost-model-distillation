@@ -11,7 +11,7 @@ from .shared import (atomic_json, checkpoints, check_space, read_json, sha256,
 
 
 def verify_run(root, bound, trajectory, selected):
-    if schedule.is_forked():
+    if schedule.uses_tick_tasks():
         from .fork_engine import verify_run as verify_fork_run
         return verify_fork_run(root, bound, trajectory, selected)
     from .controller import training_config
@@ -29,7 +29,7 @@ def verify_run(root, bound, trajectory, selected):
 
 def latest_restart(root, bound, trajectory, selected, *, full=True):
     """Read-only latest full-state restart; permanent copies survive rolling loss."""
-    if schedule.is_forked():
+    if schedule.uses_tick_tasks():
         from .fork_engine import latest_restart as latest_fork_restart
         return latest_fork_restart(root, bound, trajectory, selected, full=full)
     run_dir = schedule.training_directory(root, trajectory)
@@ -71,7 +71,7 @@ def latest_restart(root, bound, trajectory, selected, *, full=True):
 
 
 def verify(root, bound, item, selected):
-    if schedule.is_forked():
+    if schedule.uses_tick_tasks():
         from .fork_engine import verify_snapshot
         return verify_snapshot(root, bound, item, selected)
     schedule.require_design(bound)
@@ -101,6 +101,9 @@ def verify(root, bound, item, selected):
 
 def retain(root, bound, trajectory, selected, checkpoint, state):
     """Called before advancing beyond a recovery boundary; safe to retry on resume."""
+    if schedule.uses_tick_tasks():
+        from .fork_engine import retain as retain_task
+        return retain_task(root, bound, trajectory, selected, checkpoint, state)
     schedule.require_design(bound)
     schedule.require_trajectory(trajectory)
     matches = [item for item in schedule.milestones()

@@ -157,7 +157,8 @@ def prepare_runtime(root, bound, runner):
     else:
         # Preserve partial historical pilot files, but do not resume their GPU
         # search or pretend that this invocation made their measurements.
-        if (list((root / "trajectories").glob("*/run.json"))
+        if (list((root / "cells").glob("*/run.json"))
+                or list((root / "trajectories").glob("*/run.json"))
                 or list((root / "cooldowns").glob("*/run.json"))):
             raise ValueError("Existing training requires its original batch-selection identity")
         request_path = root / "pilot_request.json"
@@ -201,7 +202,9 @@ def run(root, bound, settings_path, end_points=schedule.DEFAULT_END_POINTS):
 
 
 def run_trajectories(root, bound, selected, runner, stop, end_points=schedule.DEFAULT_END_POINTS):
-    """Resume each mixture's single full-state trajectory between evaluated prefixes."""
+    """Dispatch independent cells or the bound historical training recipe."""
+    if schedule.is_independent():
+        return run_independent_cells(root, bound, selected, runner, stop, end_points)
     if schedule.is_forked():
         from .fork_controller import run_trajectories as run_forked
         return run_forked(root, bound, selected, runner, stop, end_points)
@@ -245,4 +248,31 @@ def run_trajectories(root, bound, selected, runner, stop, end_points=schedule.DE
         "training_design": schedule.DESIGN, "complete_cells": result["complete_cells"],
         "complete_milestones": result["complete_cells"],
         "complete_trajectories": result["complete_trajectories"],
+    })
+
+
+def run_independent_cells(root, bound, selected, runner, stop, end_points):
+    """Only a cell's own restart may initialize it beyond step zero."""
+    from .independent_schedule import trajectory
+    schedule.require_design(bound)
+    for item in schedule.active_milestones(end_points):
+        if stop.requested:
+            break
+        task = trajectory(item["on_policy_percent"], item["budget_points"])
+        if not check_completed_training(root, bound, item, selected):
+            message(f"Independent cell {task['id']} · original student at step 0, "
+                    "or this cell's own full-state restart")
+            if not train_with_recovery(root, task, selected, runner, until_points=task["budget_points"]):
+                break
+            if not check_completed_training(root, bound, item, selected):
+                break
+        if not ensure_evaluation(root, bound, item, selected, runner):
+            break
+        reporting.summary(root, end_points)
+    result = reporting.summary(root, end_points)
+    atomic_json(root / "status.json", {
+        "status": "complete" if result["campaign_complete"] else "paused",
+        "campaign": schedule.campaign(end_points), "training_design": schedule.DESIGN,
+        "complete_cells": result["complete_cells"], "complete_milestones": result["complete_cells"],
+        "complete_trajectories": result["complete_trajectories"], "skipped_trajectories": [],
     })

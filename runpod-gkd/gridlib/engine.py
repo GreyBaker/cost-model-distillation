@@ -28,6 +28,9 @@ def new_state():
 
 
 def check_state(state, item):
+    if schedule.uses_tick_tasks():
+        from .fork_engine import check_state as check_tick_state
+        return check_tick_state(state, item)
     schedule.require_trajectory(item)
     steps = state["step"]
     if type(steps) is not int or not 0 <= steps <= item["updates"]:
@@ -38,7 +41,7 @@ def check_state(state, item):
 
 
 def train(root, bound, item, selected, session_updates=None, microbatch=None, until_points=None):
-    if schedule.is_forked():
+    if schedule.uses_tick_tasks():
         from .fork_engine import train as train_forked
         return train_forked(root, bound, item, selected, session_updates, microbatch, until_points)
     schedule.require_design(bound)

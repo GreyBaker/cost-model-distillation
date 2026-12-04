@@ -33,6 +33,8 @@ def select_pilot(results, candidates):
 
 
 def estimate(root, selected, settings, end_points=schedule.DEFAULT_END_POINTS):
+    if schedule.is_independent():
+        raise ValueError("Independent cells use fixed batches, not historical pilot forecasts. Use summary.")
     if schedule.is_forked():
         from .fork_reporting import estimate as fork_estimate
         return fork_estimate(root, selected, settings, end_points)
@@ -56,6 +58,10 @@ def records(path):
 
 
 def summary(root, end_points=schedule.DEFAULT_END_POINTS):
+    if schedule.is_independent():
+        from . import independent_schedule
+        from .fork_reporting import summary as task_summary
+        return task_summary(root, end_points, task_schedule=independent_schedule)
     if schedule.is_forked():
         from .fork_reporting import summary as fork_summary
         return fork_summary(root, end_points)

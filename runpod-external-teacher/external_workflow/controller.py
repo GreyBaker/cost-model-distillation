@@ -92,10 +92,13 @@ def storage_projection(value):
     milestone_count = len(schedule.active_milestones())
     task_count = len(schedule.PERCENTAGES)
     fork_count = 0
-    if schedule.is_forked():
-        from gridlib.fork_schedule import tasks
-        task_count = len(tasks())
-        fork_count = len(schedule.PERCENTAGES) * len(schedule.DESIGN["fork_points"])
+    if schedule.uses_tick_tasks():
+        if schedule.is_independent():
+            task_count = len(schedule.trajectories())
+        else:
+            from gridlib.fork_schedule import tasks
+            task_count = len(tasks())
+        fork_count = len(schedule.PERCENTAGES) * len(schedule.DESIGN.get("fork_points", []))
     locked = read_json(lock_path(value["student"], ROOT))
     specs = [locked["models"]["teacher"], locked["evaluation_data"]]
     label = student_label(value["student"])
@@ -116,7 +119,7 @@ def storage_projection(value):
         "canonical_models": student_bytes + (teacher_bytes + 1) // 2,
         # Conservative optimizer upper allowance: another full model per state,
         # though factored Adafactor typically needs substantially less.
-        f"grid_{task_count}_{'tasks' if schedule.is_forked() else 'trajectories'}_two_rolling_restarts_each":
+        f"grid_{task_count}_{'tasks' if schedule.uses_tick_tasks() else 'trajectories'}_two_rolling_restarts_each":
             task_count * 2 * 2 * student_bytes,
         f"grid_{milestone_count}_permanent_full_state_milestones": milestone_count * 2 * student_bytes,
         "grid_pilot_and_transient_checkpoints": 10 * student_bytes,
@@ -136,11 +139,12 @@ def run(args):
     from gridlib import schedule
     from sftlib.model_verification import enabled, policy as verification_policy
     previous = schedule.recipe()
+    previous_seed = (schedule.trajectory(0)["selection_seed"] - 3) if schedule.is_independent() else None
     try:
         with verification_policy(getattr(args, "skip_model_verification", enabled())):
             return _run(args)
     finally:
-        schedule.configure(previous)
+        schedule.configure(previous, seed=previous_seed)
 
 
 def _run(args):
@@ -148,7 +152,10 @@ def _run(args):
         args.restored_root if args.student == "restored" else None,
         args.reference_python if args.student == "restored" else None)
     from gridlib import schedule
-    grid_recipe = schedule.configure(getattr(args, "grid_recipe", "auto"), grid)
+    from gridlib import policy
+    # Bind route draws to the same settings seed used by the isolated grid worker.
+    seed = policy.settings(args.settings)["seed"] if hasattr(args, "settings") else None
+    grid_recipe = schedule.configure(getattr(args, "grid_recipe", "auto"), grid, seed=seed)
     schedule.validate_root(grid, allow_new=True)
     os.environ["POD_DISK"] = str(disk)
     from plan import validate

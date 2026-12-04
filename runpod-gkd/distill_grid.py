@@ -22,7 +22,7 @@ def main():
 
 def _main():
     # Resolve recipe before importing controllers whose default endpoints depend
-    # on it. Fresh roots use fork320 v2; auto preserves v1 and legacy160.
+    # on it. Fresh roots use independent cells; bound roots keep their recipe.
     selection = argparse.ArgumentParser(add_help=False)
     selection.add_argument("--work-dir", type=Path, default=Path(os.environ.get("GKD_WORK", "work")))
     selection.add_argument("--recipe", choices=schedule.RECIPE_CHOICES, default="auto")
@@ -32,7 +32,8 @@ def _main():
     parser.add_argument("--skip-model-verification", action="store_true",
                         help="Trust completed canonical model weight files; training checkpoints remain fully verified")
     parser.add_argument("--recipe", choices=schedule.RECIPE_CHOICES, default="auto",
-                        help="Fresh fork320 uses on=1.22 v2; auto preserves on=1.3 fork320-v1 and legacy160")
+                        help="Fresh auto uses independent320 (each cell from zero, off=1/on=1.2); "
+                             "auto preserves bound fork320/legacy160 runs")
     parser.add_argument("--work-dir", type=Path, default=Path(os.environ.get("GKD_WORK", "work")))
     parser.add_argument("--sft-work", type=Path, default=Path(os.environ.get("SFT_WORK", "../runpod-sft/work")))
     parser.add_argument("--settings", type=Path, default=policy.ROOT / "settings.json")
@@ -59,6 +60,8 @@ def _main():
     args = parser.parse_args()
     operation = args.command or "plan"
     settings = policy.settings(args.settings)
+    schedule.configure(schedule.recipe(), args.work_dir.expanduser().resolve(),
+                       seed=None if operation == "summary" else settings["seed"])
     if operation == "plan":
         schedule.validate_root(args.work_dir.expanduser().resolve(), allow_new=True)
         display({**policy.plan(args.end_points), "settings": settings}, "Point-budget GKD plan", args.json)
@@ -157,7 +160,9 @@ def _main():
                         raise ValueError("Session pilot update cap must be positive")
                     target = args.until_points
                     if target is None:
-                        if schedule.is_forked():
+                        if schedule.is_independent():
+                            target = item["budget_points"]
+                        elif schedule.is_forked():
                             target = (item["budget_points"] if item["kind"] == "cooldown"
                                       else schedule.campaign(args.end_points)["trunk_end_points"])
                         else:
