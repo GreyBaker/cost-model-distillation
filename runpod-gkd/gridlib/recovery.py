@@ -44,8 +44,8 @@ def evaluation_path(root, item):
 
 
 def evaluation_initial(root, bound, selected):
-    from .evalpilot import saved
-    return saved(root, bound, selected)["batch_size"]
+    from .batchpolicy import saved_evaluation
+    return saved_evaluation(root, selected)["batch_size"]
 
 
 def evaluation_microbatch(root, bound, item, selected):
@@ -68,7 +68,7 @@ def lower(root, path, initial, failed, *, training=False, **context):
 
 
 def checkpoint_for_retry(root, item):
-    from .milestones import latest_restart
+    from .engine import latest_restart
     return latest_restart(root, read_json(root / "binding.json"), item,
                           read_json(root / "pilot.json")["selected"])
 

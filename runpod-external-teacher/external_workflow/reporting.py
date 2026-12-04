@@ -79,7 +79,8 @@ def display_quality(work, report):
     mode = definition.get("student") if isinstance(definition, dict) else None
     if mode in ("public", "weak", "pki") \
             and report.get("publisher_student_r2") is None:
-        models = _optional_json(root / "models.lock.json").get("models", {})
+        from .sources import specifications
+        models = specifications(mode)["models"]
         public = models.get(student_label(mode), {}) if isinstance(models, dict) else {}
         reference = public.get("publisher_reported_validation_rouge2") if isinstance(public, dict) else None
         if reference is not None:
@@ -94,3 +95,4 @@ def display_quality(work, report):
                 message("  Publisher pki-student evaluation coverage/decoding and original checkpoint lineage "
                         "are not verified; our full greedy validation uses 11,332 examples.")
     message(f"  Saved quality report: {root / 'reports/quality/report.json'}")
+    message(f"  Student/teacher validation results: {Path(work) / 'VALIDATION_RESULTS.json'}")

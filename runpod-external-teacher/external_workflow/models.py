@@ -296,7 +296,8 @@ def export(work, role):
                        target_probe["generated"]):
         raise ValueError("Same-precision export/reload generation changed")
     save_file({k: v for k, v in after.items() if not k.startswith("gradient.")}, scratch / "probe.safetensors")
-    locked = read_json(Path(work) / "models.lock.json") if mode in ("weak", "pki") else None
+    from .sources import work_manifest
+    locked = work_manifest(work) if mode in ("weak", "pki") else None
     atomic_json(scratch / "provenance.json", {
         "role": role, "source": str(source_path), "source_complete_sha256": sha256(source_path / "COMPLETE.json"),
         "local_sft_updates": 0, **import_history(mode, role, locked),

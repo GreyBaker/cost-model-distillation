@@ -1,20 +1,21 @@
-"""Continuous mixtures, strict full-state restart and joint-fit pilots."""
+"""Independent whole-batch GKD with strict owned full-state recovery."""
 from __future__ import annotations
 
-import heapq
-import json
-from pathlib import Path
+import math
+import os
 import random
+import shutil
 import time
 import uuid
 
-from .policy import PROTOCOL, TRAIN_N, chunks, lr_factor, update_spec
-from . import schedule
-from .shared import Cursor, atomic_json, checkpoints, read_json, sha256
-from sftlib.console import duration, message, progress
+from . import schedule as fs
+from .shared import (Cursor, atomic_json, checkpoints, check_space, read_json, sha256,
+                     sync_directory, sync_tree)
+from sftlib.console import duration, progress
 
 
 def append(path, record):
+    import json
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as stream:
         stream.write(json.dumps({"unix_time": time.time(), **record}, allow_nan=False) + "\n")
@@ -22,263 +23,299 @@ def append(path, record):
 
 
 def new_state():
-    return {"step": 0, "cursor": 0, "points": 0, "on_policy_examples": 0,
-            "off_policy_examples": 0, "training_seconds": 0.0,
-            "source_tokens": 0, "target_tokens": 0}
+    return {"step": 0, "cursor": 0, "points_ticks": 0, "points": 0,
+            "on_policy_examples": 0, "off_policy_examples": 0,
+            "training_seconds": 0.0, "source_tokens": 0, "target_tokens": 0}
 
 
-def check_state(state, item):
-    if schedule.uses_tick_tasks():
-        from .fork_engine import check_state as check_tick_state
-        return check_tick_state(state, item)
-    schedule.require_trajectory(item)
-    steps = state["step"]
-    if type(steps) is not int or not 0 <= steps <= item["updates"]:
-        raise ValueError("Invalid saved update count")
-    expected = schedule.accounting(item, steps)
-    if any(state[k] != v for k, v in expected.items()):
-        raise ValueError("Checkpoint point/mixture/data-cursor accounting differs")
+def config(bound, task, selected):
+    return {"cell": task, "microbatch": selected["microbatch"],
+            "settings": bound["settings"], "protocol": bound["protocol"]}
 
 
-def train(root, bound, item, selected, session_updates=None, microbatch=None, until_points=None):
-    if schedule.uses_tick_tasks():
-        from .fork_engine import train as train_forked
-        return train_forked(root, bound, item, selected, session_updates, microbatch, until_points)
-    schedule.require_design(bound)
-    schedule.require_trajectory(item)
-    started = time.monotonic()
+def signatures(root):
+    return {"binding_sha256": sha256(root / "binding.json"),
+            "pilot_sha256": sha256(root / "pilot.json")}
+
+
+def check_state(state, task):
+    fs.require_trajectory(task)
+    step = state.get("step")
+    if type(step) is not int or not task["start_step"] <= step <= task["updates"]:
+        raise ValueError("Saved update is outside this training task")
+    if any(state.get(k) != value for k, value in fs.accounting(task, step).items()):
+        raise ValueError("Saved tick/mixture/cursor accounting differs")
+    for key in ("training_seconds", "source_tokens", "target_tokens"):
+        value = state.get(key)
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"Invalid cumulative {key}")
+
+
+def verify_run(root, bound, task, selected):
+    fs.require_design(bound)
+    fs.require_trajectory(task)
+    run = read_json(fs.training_directory(root, task) / "run.json")
+    if (run["config"] != config(bound, task, selected) or run["signatures"] != signatures(root)
+            or run["initial_student"] != bound["inputs"]["paths"]["student_checkpoint"]):
+        raise ValueError("Task configuration/initialization/binding changed")
+    if run.get("parent") is not None:
+        raise ValueError("Task parent differs from its required initialization")
+    return run
+
+
+def _verify_snapshot(root, task, selected, owner, record, run, expected, step):
+    if (any(record.get(k) != value for k, value in expected.items())
+            or record["run_id"] != run["run_id"] or record["signatures"] != signatures(root)):
+        raise ValueError("Foreign immutable snapshot")
+    checkpoint = owner / "checkpoint"
+    if record["checkpoint_complete_sha256"] != sha256(checkpoint / "COMPLETE.json"):
+        raise ValueError("Immutable snapshot completion marker changed")
+    marker = checkpoints.verify(checkpoint, run["run_id"])
+    metadata = read_json(checkpoint / "metadata.json")
+    check_state(record["accounting"], task)
+    if (marker["step"] != step or record["accounting"]["step"] != step
+            or metadata["config"] != run["config"] or metadata["signatures"] != run["signatures"]
+            or "training_state.pt" not in marker["files"]):
+        raise ValueError("Snapshot state/configuration disagrees")
+    return checkpoint, record
+
+
+def verify_snapshot(root, bound, item, selected):
+    fs.require_milestone(item)
+    task = fs.trajectory(item["on_policy_percent"], item["budget_points"])
+    run = verify_run(root, bound, task, selected)
+    owner = fs.evaluation_directory(root, item)
+    return _verify_snapshot(root, task, selected, owner, read_json(owner / "snapshot.json"), run,
+                            {"milestone": item}, item["updates"])
+
+
+def latest_restart(root, bound, task, selected, *, full=True):
+    run_dir = fs.training_directory(root, task)
+    if not (run_dir / "run.json").exists():
+        if run_dir.exists() and any(run_dir.iterdir()):
+            raise ValueError("Nonempty task directory has no owner")
+        return None, None
+    run = verify_run(root, bound, task, selected)
+    candidates = [(read_json(path / "COMPLETE.json")["step"], path, None)
+                  for path in checkpoints.completed(run_dir)]
+    item = fs.milestone(task["on_policy_percent"], task["budget_points"])
+    owner = fs.evaluation_directory(root, item)
+    if (owner / "snapshot.json").exists():
+        candidates.append((item["updates"], owner / "checkpoint", item))
+    if not candidates:
+        # A process can die after creating run.json but before saving update zero.
+        # Never silently reconstruct history if any update was actually recorded.
+        from .reporting import records
+        if any(row.get("event") == "update" for path in (run_dir / "sessions").glob("*.jsonl")
+               for row in records(path)):
+            raise ValueError("Recorded training has no complete recovery state")
+        return None, None
+    step, checkpoint, kind = max(candidates, key=lambda row: row[0])
+    if not task["start_step"] <= step <= task["updates"]:
+        raise ValueError("Recovery checkpoint is outside its task")
+    if full and kind is not None:
+        checkpoint, _ = verify_snapshot(root, bound, kind, selected)
+    marker = (checkpoints.verify(checkpoint, run["run_id"]) if full
+              else read_json(checkpoint / "COMPLETE.json"))
+    metadata = read_json(checkpoint / "metadata.json")
+    if (marker["step"] != step or metadata["step"] != step
+            or metadata["config"] != run["config"] or metadata["signatures"] != run["signatures"]
+            or "training_state.pt" not in marker["files"]):
+        raise ValueError("Recovery state differs from owned task")
+    return checkpoint, marker
+
+
+def _publish(root, bound, task, selected, checkpoint, state, owner, descriptor):
+    if (owner / "snapshot.json").exists():
+        verify_snapshot(root, bound, descriptor["milestone"], selected)
+        return
+    if owner.exists():
+        raise ValueError("Unowned permanent snapshot directory; no overwriting")
+    marker = checkpoints.verify(checkpoint, read_json(fs.training_directory(root, task) / "run.json")["run_id"])
+    owner.parent.mkdir(parents=True, exist_ok=True)
+    check_space(owner.parent, sum(row["bytes"] for row in marker["files"].values()) + 1024 ** 3)
+    scratch = owner.parent / ("." + owner.name + "-" + uuid.uuid4().hex + ".incomplete")
+    scratch.mkdir()
+    shutil.copytree(checkpoint, scratch / "checkpoint")
+    atomic_json(scratch / "snapshot.json", {
+        **descriptor, "run_id": marker["run_id"], "signatures": signatures(root),
+        "accounting": dict(state), "checkpoint_complete_sha256": sha256(checkpoint / "COMPLETE.json")})
+    checkpoints.verify(scratch / "checkpoint", marker["run_id"])
+    sync_tree(scratch)
+    os.replace(scratch, owner)
+    sync_directory(owner.parent)
+
+
+def retain(root, bound, task, selected, checkpoint, state):
+    if state["step"] == task["updates"]:
+        item = fs.milestone(task["on_policy_percent"], task["budget_points"])
+        _publish(root, bound, task, selected, checkpoint, state,
+                 fs.evaluation_directory(root, item), {"milestone": item})
+
+
+def initialize_run(run_dir, run):
+    """Publish task ownership as a directory, not a file in an unowned directory.
+
+    A hard kill while atomic_json writes its temporary file leaves only a sibling
+    staging directory. It can never make the real task directory unresumable.
+    """
+    run_dir.parent.mkdir(parents=True, exist_ok=True)
+    scratch = run_dir.parent / ("." + run_dir.name + "-bootstrap-" + uuid.uuid4().hex + ".incomplete")
+    scratch.mkdir()
+    atomic_json(scratch / "run.json", run)
+    sync_tree(scratch)
+    if run_dir.exists():
+        if any(run_dir.iterdir()):
+            raise ValueError("Refusing to replace an unowned nonempty task directory")
+        run_dir.rmdir()  # Empty operational task directory only; no contents discarded.
+    os.replace(scratch, run_dir)
+    sync_directory(run_dir.parent)
+
+
+def train(root, bound, task, selected, session_updates=None, microbatch=None, until_points=None):
+    fs.require_design(bound)
+    fs.require_trajectory(task)
     import torch
     from sftlib.training import StopRequest, seed, rng_state, restore_rng
     from . import backend
     settings = bound["settings"]
-    microbatch = selected["microbatch"] if microbatch is None else microbatch
-    if type(microbatch) is not int or not 1 <= microbatch <= selected["microbatch"] or 32 % microbatch:
-        raise ValueError("Microbatch must be a positive divisor of 32 no larger than the original pilot selection")
-    run_dir = schedule.training_directory(root, item)
-    target = schedule.milestone(item["on_policy_percent"],
-                               schedule.DEFAULT_END_POINTS if until_points is None else until_points)
-    target_step = target["updates"]
+    if task["selection_seed"] != settings["seed"] + 3:
+        raise ValueError("Cell selection seed differs from bound settings")
+    mb = selected["microbatch"] if microbatch is None else microbatch
+    if type(mb) is not int or not 1 <= mb <= selected["microbatch"] or 32 % mb:
+        raise ValueError("Invalid recovery microbatch")
+    nominal = task["budget_points"] if until_points is None else until_points
+    target_step = fs.boundary(task["on_policy_percent"], nominal)[2]
+    if not task["start_step"] <= target_step <= task["updates"]:
+        raise ValueError("Training target is outside the task")
+    if nominal != task["budget_points"]:
+        raise ValueError("An independent cell trains only toward its own endpoint")
+    run_dir = fs.training_directory(root, task)
+    value, sig = config(bound, task, selected), signatures(root)
     run_file = run_dir / "run.json"
-    value = {"cell": item, "microbatch": selected["microbatch"], "settings": settings,
-             "protocol": PROTOCOL}
-    signatures = {"binding_sha256": sha256(root / "binding.json"),
-                  "pilot_sha256": sha256(root / "pilot.json")}
-    checkpoint, marker = None, None
     if run_file.exists():
-        run = read_json(run_file)
-        if run["config"] != value or run["signatures"] != signatures:
-            raise ValueError("Cell configuration/pilot/input identity changed")
-        # A first-load/save OOM may leave owned metadata but no update-zero state.
-        from .milestones import latest_restart
-        checkpoint, marker = latest_restart(root, bound, item, selected)
-        if marker is not None and marker["step"] > target_step:
-            message(f"{item['id']} already exceeds requested endpoint; leaving checkpoints unchanged.")
-            return
+        run = verify_run(root, bound, task, selected)
+        checkpoint, marker = latest_restart(root, bound, task, selected)
     else:
-        if run_dir.exists():
-            raise FileExistsError(f"Inspect nonempty/unowned cell directory: {run_dir}")
-    message(f"Loading {item['id']} · microbatch {microbatch}"
-            + (" · resuming latest checkpoint..." if checkpoint else " · fresh common SFT initialization..."))
-    device, runtime, tokenizer, student, teacher, datasets = backend.load_pair(
-        bound, settings, checkpoint)
-    if runtime != selected["runtime"]:
-        raise ValueError("Hardware/software changed since pilot; use a new grid directory")
-    if run_file.exists():
-        if runtime != run["runtime"]:
-            raise ValueError("Resume runtime changed")
-    else:
-        run_dir.mkdir(parents=True)
-        run = {"run_id": uuid.uuid4().hex, "config": value, "signatures": signatures,
-               "runtime": runtime, "initial_student": bound["inputs"]["paths"]["student_checkpoint"]}
-        atomic_json(run_file, run)
+        if run_dir.exists() and any(run_dir.iterdir()):
+            raise ValueError("Unowned task directory")
+        checkpoint, marker = None, None
+        run = None
+    if marker is not None and marker["step"] > target_step:
+        raise ValueError("Cell checkpoint exceeds its endpoint")
+    started = time.monotonic()
+    device, runtime, tokenizer, student, teacher, datasets = backend.load_pair(bound, settings, checkpoint)
+    if runtime != selected["runtime"] or (run is not None and runtime != run["runtime"]):
+        raise ValueError("Runtime changed since calibration")
+    if run is None:
+        run = {"run_id": uuid.uuid4().hex, "config": value, "signatures": sig, "runtime": runtime,
+               "initial_student": bound["inputs"]["paths"]["student_checkpoint"], "parent": None}
+        initialize_run(run_dir, run)
     seed(settings["seed"])
     opt = backend.optimizer(student, settings["learning_rate"])
     state = new_state()
     cursor = Cursor(len(datasets["train"]), settings["data_seed"])
     branch_rng = random.Random(settings["seed"] + 2)
-    if checkpoint:
+    selection_rng = random.Random(task["selection_seed"])
+    if checkpoint is not None:
         loaded = torch.load(checkpoint / "training_state.pt", map_location="cpu", weights_only=True)
         execution = loaded["execution_config"]
-        saved_batch = execution.get("microbatch")
+        expected = value
         if ({k: v for k, v in execution.items() if k != "microbatch"}
-                != {k: v for k, v in value.items() if k != "microbatch"}
-                or type(saved_batch) is not int or not 1 <= saved_batch <= selected["microbatch"]
-                or 32 % saved_batch):
-            raise ValueError("Checkpoint execution recipe/effective-batch partition is invalid")
+                != {k: v for k, v in expected.items() if k != "microbatch"}
+                or type(execution.get("microbatch")) is not int
+                or not 1 <= execution["microbatch"] <= selected["microbatch"] or 32 % execution["microbatch"]):
+            raise ValueError("Recovery execution recipe/batching differs")
         opt.load_state_dict(loaded["optimizer"])
         state = loaded["accounting"]
-        check_state(state, item)
-        if marker["step"] != state["step"] or loaded["step"] != state["step"]:
-            raise ValueError("Restart marker/state step mismatch")
+        check_state(state, task)
+        if loaded["step"] != state["step"] or marker["step"] != state["step"]:
+            raise ValueError("Optimizer/model/accounting checkpoint steps differ")
         cursor.position = state["cursor"]
         branch_rng.setstate(loaded["branch_rng"])
+        if loaded.get("selection_rng") != fs.selection_state(task, state["step"]):
+            raise ValueError("Saved whole-batch selection RNG differs from committed update count")
+        selection_rng.setstate(loaded["selection_rng"])
+        # Restore AFTER model/optimizer loading and seed setup.
         restore_rng(loaded["rng"])
         del loaded
+    check_state(state, task)
     session = run_dir / "sessions" / (uuid.uuid4().hex + ".jsonl")
     append(session, {"event": "initialized", "seconds": time.monotonic() - started,
                      "step": state["step"], "from_checkpoint": str(checkpoint) if checkpoint else None,
-                     "microbatch": microbatch, "effective_batch_size": 32})
-    last_saved = state["step"] if checkpoint else -1
+                     "microbatch": mb, "effective_batch_size": 32})
+    last_saved = state["step"] if checkpoint is not None else -1
     start_step = state["step"]
-    bar = progress(target["points"], initial=state["points"], desc=f"GKD {item['id']}", unit="pt")
+    bar = progress(nominal, initial=state["points"], desc=f"GKD {task['id']}", unit="pt")
 
     def save(reason):
-        nonlocal last_saved, checkpoint
-        if last_saved == state["step"]:
-            from .milestones import retain
-            retain(root, bound, item, selected, checkpoint, state)
-            return
-        before = time.monotonic()
-        checkpoint = checkpoints.save(run_dir, student, tokenizer,
-                                      {"step": state["step"], "accounting": dict(state),
-                                       "optimizer": opt.state_dict(), "rng": rng_state(),
-                                       "branch_rng": branch_rng.getstate(),
-                                       "execution_config": {**value, "microbatch": microbatch}}, reason)
-        last_saved = state["step"]
-        from .milestones import retain
-        retain(root, bound, item, selected, checkpoint, state)
-        append(session, {"event": "checkpoint", "step": last_saved,
-                         "seconds": time.monotonic() - before})
-        message(f"{item['id']} checkpoint saved: update {last_saved:,}, "
-                f"{state['points']:,}/{target['points']:,} points (160K LR horizon).")
-        atomic_json(run_dir / "training_summary.json",
-                    {"status": "paused", "cell": item, **state,
-                     "checkpoint": str(checkpoint),
-                     "initial_student": run["initial_student"], "signatures": signatures,
-                     "microbatch": microbatch})
+        nonlocal checkpoint, last_saved
+        if last_saved != state["step"]:
+            before = time.monotonic()
+            checkpoint = checkpoints.save(run_dir, student, tokenizer, {
+                "step": state["step"], "accounting": dict(state), "optimizer": opt.state_dict(),
+                "rng": rng_state(), "branch_rng": branch_rng.getstate(),
+                "selection_rng": selection_rng.getstate(),
+                "execution_config": {**value, "microbatch": mb}}, reason)
+            last_saved = state["step"]
+            append(session, {"event": "checkpoint", "step": last_saved, "seconds": time.monotonic() - before})
+        retain(root, bound, task, selected, checkpoint, state)
+        atomic_json(run_dir / "training_summary.json", {
+            "status": "complete" if state["step"] == task["updates"] else "paused",
+            "cell": task, **state, "checkpoint": str(checkpoint), "microbatch": mb,
+            "parent": None, "target_reached": state["step"] == target_step})
 
     try:
         torch.cuda.reset_peak_memory_stats(device)
         with StopRequest() as stop:
-            # A failed first update can resume from an owned zero-update restart.
-            save("initial state")
-            recovery_steps = set(schedule.boundary_steps(item["on_policy_percent"]))
+            save("initial/recovered state")
+            recovery_steps = set(fs.boundary_steps(task["on_policy_percent"]))
             while state["step"] < target_step and not stop.requested:
-                spec = update_spec(item, state["step"])
-                # Include host row selection/mixture planning in synchronized update time.
+                spec = fs.update(task, state["step"])
                 torch.cuda.synchronize(device)
                 before = time.monotonic()
                 rows = [datasets["train"][i] for i in cursor.take(spec["examples"])]
-                flags = [True] * spec["on"] + [False] * spec["off"]
-                branch_rng.shuffle(flags)
-                batches = chunks(rows, flags, microbatch, branch_rng)
-                rate = settings["learning_rate"] * lr_factor(state["points"], spec["points"], item["budget_points"])
+                online = selection_rng.random() < task["on_policy_percent"] / 100
+                if online != spec["online"]:
+                    raise ValueError("Whole-batch draw differs from the seeded accounting schedule")
+                batches = [(online, rows[i:i + mb]) for i in range(0, len(rows), mb)]
+                rate = settings["learning_rate"] * fs.lr_factor(task, state["points_ticks"], spec["points_ticks"])
                 for group in opt.param_groups:
                     group["lr"] = rate
                 result = backend.update(student, teacher, tokenizer, opt, batches, len(rows), device)
                 torch.cuda.synchronize(device)
                 result["training_seconds"] = time.monotonic() - before
-                state["step"] += 1
-                state["cursor"] = cursor.position
-                state["points"] += spec["points"]
-                state["on_policy_examples"] += spec["on"]
-                state["off_policy_examples"] += spec["off"]
+                # Charge actual examples, then verify against seeded accounting.
+                ticks = len(rows) * fs.example_ticks(online)
+                state.update(
+                    step=state["step"] + 1, cursor=state["cursor"] + len(rows),
+                    points_ticks=state["points_ticks"] + ticks,
+                    points=(state["points_ticks"] + ticks) / fs.TICKS_PER_POINT,
+                    on_policy_examples=state["on_policy_examples"] + (len(rows) if online else 0),
+                    off_policy_examples=state["off_policy_examples"] + (0 if online else len(rows)))
                 for key in ("training_seconds", "source_tokens", "target_tokens"):
                     state[key] += result[key]
-                check_state(state, item)
+                check_state(state, task)
                 append(session, {"event": "update", "step": state["step"], "points": state["points"],
-                                 "on": spec["on"], "off": spec["off"], "learning_rate": rate,
-                                 "microbatch": microbatch, "microbatches": len(batches), **result})
+                                 "points_ticks": state["points_ticks"], "on": spec["on"], "off": spec["off"],
+                                 "online": spec["online"],
+                                 "learning_rate": rate, "microbatch": mb, "microbatches": len(batches), **result})
                 bar.set_postfix(loss=f"{result['loss']:.4f}", lr=f"{rate:.2g}",
-                                update=f"{state['step']}/{target_step}", mb=microbatch,
-                                VRAM=f"{result.get('peak_allocated_bytes', 0) / 1024**3:.1f}GiB",
                                 train=duration(state["training_seconds"]), refresh=False)
-                bar.update(spec["points"])
+                bar.update(state["points"] - bar.n)
+                # Cosmetic only: the authoritative counter is integer ticks.
+                bar.n = state["points"]
                 stopping = stop.requested or (session_updates is not None
-                                              and state["step"] - start_step >= session_updates)
-                periodic = state["step"] in recovery_steps
-                if stopping or state["step"] == target_step or periodic:
+                                             and state["step"] - start_step >= session_updates)
+                if stopping or state["step"] == target_step or state["step"] in recovery_steps:
                     save("pause/final" if stopping or state["step"] == target_step else "periodic")
                 if stopping:
                     break
             save("session end")
-        status = "complete" if state["step"] == item["updates"] else "paused"
-        atomic_json(run_dir / "training_summary.json",
-                    {"status": status, "cell": item, **state,
-                     "checkpoint": str(checkpoint),
-                     "requested_end_points": target["budget_points"],
-                     "target_reached": state["step"] == target_step,
-                     "initial_student": run["initial_student"], "signatures": signatures,
-                     "microbatch": microbatch})
     except BaseException as error:
         atomic_json(run_dir / "failure.json", {"error": str(error), "last_saved_step": last_saved,
-                    "recovery": "Resume only this cell's latest COMPLETE checkpoint; preserve incomplete files."})
+                                              "recovery": "restore only this task's complete full state"})
         raise
     finally:
         bar.close()
         append(session, {"event": "session_end", "seconds": time.monotonic() - started})
-
-
-def pilot_worker(root, bound, microbatch, online, output):
-    """Fresh process per candidate/branch, forced max-length online memory stress."""
-    schedule.require_design(bound)
-    started = time.monotonic()
-    import torch
-    from sftlib.training import seed, rng_state, restore_rng
-    from . import backend
-    settings = bound["settings"]
-    try:
-        device, runtime, tokenizer, student, teacher, datasets = backend.load_pair(bound, settings)
-        seed(settings["seed"])
-        dataset = datasets["train"]
-        if len(dataset) != TRAIN_N:
-            raise ValueError("Pilot must hold the full prepared training pool")
-        # A bounded top-96 heap, not a duplicate copy of the full data.
-        indices = heapq.nlargest(96, range(len(dataset)),
-                                key=lambda i: (len(dataset[i]["input_ids"]), len(dataset[i]["labels"])))
-        rows = [dataset[i] for i in indices[:32]]
-        batches = [(online, rows[i:i + microbatch]) for i in range(0, 32, microbatch)]
-        opt = backend.optimizer(student, settings["learning_rate"])
-        torch.cuda.reset_peak_memory_stats(device)
-        records = []
-        with progress(settings["pilot_updates"], desc=f"Pilot mb={microbatch} {'online' if online else 'offline'}",
-                      unit="update") as bar:
-            for _ in range(settings["pilot_updates"]):
-                record = backend.update(student, teacher, tokenizer, opt, batches, 32, device, force_cap=True)
-                records.append(record)
-                bar.set_postfix(loss=f"{record['loss']:.4f}",
-                                VRAM=f"{record['peak_reserved_bytes'] / 1024**3:.1f}GiB", refresh=False)
-                bar.update()
-        # Checkpoint save and real reload/update are part of fit, not just forward/backward.
-        # An interrupted fit attempt may already own an unfinished restart
-        # directory. Preserve it and use a new attempt, not an approval stop.
-        pilot_run = output.parent / (output.stem + "-restart-" + uuid.uuid4().hex)
-        pilot_run.mkdir(parents=True)
-        run = {"run_id": uuid.uuid4().hex, "config": {"microbatch": microbatch, "online": online},
-               "signatures": {"binding": sha256(root / "binding.json")}}
-        atomic_json(pilot_run / "run.json", run)
-        message(f"Pilot mb={microbatch} {'online' if online else 'offline'}: checking checkpoint save/reload...")
-        before = time.monotonic()
-        checkpoint = checkpoints.save(pilot_run, student, tokenizer,
-                                     {"step": settings["pilot_updates"], "optimizer": opt.state_dict(),
-                                      "rng": rng_state()}, "joint-fit-pilot")
-        save_seconds = time.monotonic() - before
-        checkpoints.verify(checkpoint, run["run_id"])
-        # Release both models before reloading the saved student plus frozen teacher.
-        del opt, student, teacher, datasets, dataset, batches
-        torch.cuda.empty_cache()
-        device, runtime_after, tokenizer, student, teacher, datasets = backend.load_pair(bound, settings, checkpoint)
-        if runtime_after != runtime:
-            raise ValueError("Pilot runtime changed during reload")
-        opt = backend.optimizer(student, settings["learning_rate"])
-        loaded = torch.load(checkpoint / "training_state.pt", map_location="cpu", weights_only=True)
-        opt.load_state_dict(loaded["optimizer"])
-        restore_rng(loaded["rng"])
-        del loaded
-        batches = [(online, rows[i:i + microbatch]) for i in range(0, 32, microbatch)]
-        resumed = backend.update(student, teacher, tokenizer, opt, batches, 32, device, force_cap=True)
-        peak = max(row["peak_reserved_bytes"] for row in records + [resumed])
-        status = "pass" if peak <= runtime["total_memory"] * settings["pilot_reserved_fraction_limit"] else "headroom"
-        result = {"status": status, "microbatch": microbatch, "online": online, "runtime": runtime,
-                  "updates": records, "resumed_update": resumed,
-                  "mean_update_seconds": sum(x["training_seconds"] for x in records[1:]) / (len(records) - 1),
-                  "checkpoint_seconds": save_seconds, "peak_reserved_bytes": peak,
-                  "wall_seconds": time.monotonic() - started,
-                  "stress": "1024/64 fixed scoring; online minimum 63 / maximum 64 new tokens"}
-    except torch.cuda.OutOfMemoryError as error:
-        result = {"status": "oom", "microbatch": microbatch, "online": online,
-                  "error": str(error), "wall_seconds": time.monotonic() - started}
-    result["binding_sha256"] = sha256(root / "binding.json")
-    atomic_json(output, result)
-    message(f"Pilot mb={microbatch} {'online' if online else 'offline'}: {result['status'].upper()}"
-            + (f", {result['mean_update_seconds']:.2f}s/update" if "mean_update_seconds" in result else ""))

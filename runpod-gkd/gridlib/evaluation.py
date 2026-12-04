@@ -31,7 +31,7 @@ def source(root, bound, item):
     else:
         require_milestone(item)
         from .controller import saved_pilot
-        from .milestones import verify
+        from .engine import verify_snapshot as verify
         directory, _ = verify(root, bound, item, saved_pilot(root))
     return directory
 

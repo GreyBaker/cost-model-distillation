@@ -2,9 +2,7 @@
 from __future__ import annotations
 
 import math
-from pathlib import Path
-
-ROOT = Path(__file__).resolve().parents[1]
+import copy
 STUDENT_MODES = ("restored", "public", "weak", "pki")
 
 
@@ -15,9 +13,37 @@ def student_label(mode):
             "pki": "pki_student"}[mode]
 
 
-def lock_path(mode, root=ROOT):
-    student_label(mode)
-    return Path(root) / (f"models.{mode}.lock.json" if mode in ("weak", "pki") else "models.lock.json")
+def specifications(mode="restored"):
+    """A detached snapshot of the hardcoded pins; never read repository JSON."""
+    from .pins import TEACHER, PUBLIC_STUDENT, WEAK_STUDENT, PKI_STUDENT, XSUM
+    label = student_label(mode)
+    models = {"teacher": TEACHER}
+    if label is not None:
+        models[label] = {"public": PUBLIC_STUDENT, "weak": WEAK_STUDENT, "pki": PKI_STUDENT}[mode]
+    return copy.deepcopy({"schema": "external-xsum-sources-v1", "models": models, "evaluation_data": XSUM})
+
+
+def manifest(definition, root):
+    """Read embedded pins, or verify an existing immutable legacy receipt."""
+    from .common import owned, read_json, sha256
+    if "sources" in definition:
+        value = definition["sources"]
+    else:
+        path = owned(root, "models.lock.json")
+        if sha256(path) != definition["models_lock_sha256"]:
+            raise ValueError("Frozen external source lock changed")
+        return read_json(path)  # Historical identities bind these exact receipt bytes.
+    expected = specifications(definition["student"])
+    label = student_label(definition["student"])
+    models = {key: value["models"][key] for key in ("teacher", *([label] if label else []))}
+    if models != expected["models"] or value["evaluation_data"] != expected["evaluation_data"]:
+        raise ValueError("Pinned source constants differ from frozen experiment sources")
+    return value
+
+
+def work_manifest(work):
+    from .common import request
+    return manifest(request(work)["definition"], work)
 
 
 def weight_file(spec):

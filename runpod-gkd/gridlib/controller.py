@@ -17,18 +17,17 @@ from . import schedule
 from sftlib.console import message, output as display, run_logged
 
 
-def command(root, sft_work, settings_path, operation, *extra, end_points=schedule.DEFAULT_END_POINTS):
+def command(root, sft_work, operation, *extra, end_points=schedule.DEFAULT_END_POINTS):
     from sftlib.model_verification import arguments
     return [sys.executable, "-u", str(ROOT / "distill_grid.py"), "--work-dir", str(root),
-             "--sft-work", str(sft_work), "--settings", str(settings_path),
-             "--recipe", schedule.recipe(),
+             "--sft-work", str(sft_work),
              *arguments(),
             "--end-points", str(end_points), operation, *map(str, extra)]
 
 
 class Runner:
-    def __init__(self, root, sft_work, settings_path, stop, end_points=schedule.DEFAULT_END_POINTS):
-        self.root, self.sft_work, self.settings_path, self.stop = root, sft_work, settings_path, stop
+    def __init__(self, root, sft_work, stop, end_points=schedule.DEFAULT_END_POINTS):
+        self.root, self.sft_work, self.stop = root, sft_work, stop
         self.end_points = end_points
 
     def call(self, operation, cell_id, *extra):
@@ -51,7 +50,7 @@ class Runner:
             if operation in ("train", "evaluate"):
                 worker_extra += ["--attempt-result", str(attempt)]
             code = run_logged(
-                command(self.root, self.sft_work, self.settings_path, "_" + operation, *worker_extra,
+                command(self.root, self.sft_work, "_" + operation, *worker_extra,
                         end_points=self.end_points),
                 log, self.stop, cwd=ROOT,
                 env={"PYTHONUNBUFFERED": "1", "TOKENIZERS_PARALLELISM": "false"})
@@ -78,12 +77,8 @@ def saved_pilot(root):
     pilot = read_json(root / "pilot.json")
     if pilot["binding_sha256"] != sha256(root / "binding.json"):
         raise ValueError("Saved pilot belongs to different inputs/settings/code")
-    for entry in pilot["result_files"]:
-        if sha256(Path(entry["path"])) != entry["sha256"]:
-            raise ValueError("Saved pilot result changed")
-    if pilot.get("mode") == batchpolicy.MODE:
-        if pilot != batchpolicy.training_record(root, pilot["selected"]["runtime"]):
-            raise ValueError("Fixed training selection differs from recorded batch policy")
+    if pilot != batchpolicy.training_record(root, pilot["selected"]["runtime"]):
+        raise ValueError("Fixed training selection differs from recorded batch policy")
     return pilot["selected"]
 
 
@@ -135,7 +130,7 @@ def training_config(bound, item, selected):
 
 
 def check_completed_training(root, bound, item, selected):
-    from .milestones import verify
+    from .engine import verify_snapshot as verify
     schedule.require_design(bound)
     if not (schedule.evaluation_directory(root, item) / "snapshot.json").exists():
         return False
@@ -157,14 +152,8 @@ def prepare_runtime(root, bound, runner):
     else:
         # Preserve partial historical pilot files, but do not resume their GPU
         # search or pretend that this invocation made their measurements.
-        if (list((root / "cells").glob("*/run.json"))
-                or list((root / "trajectories").glob("*/run.json"))
-                or list((root / "cooldowns").glob("*/run.json"))):
+        if list((root / "cells").glob("*/run.json")):
             raise ValueError("Existing training requires its original batch-selection identity")
-        request_path = root / "pilot_request.json"
-        if (request_path.exists() and read_json(request_path) !=
-                {"binding_sha256": sha256(root / "binding.json"), "runtime": runtime}):
-            raise ValueError("Saved runtime request differs from current GPU/software/inputs")
         atomic_json(root / "pilot.json", batchpolicy.training_record(root, runtime))
         selected = saved_pilot(root)
     batchpolicy.ensure_evaluation(root, bound, selected)
@@ -175,11 +164,12 @@ def prepare_runtime(root, bound, runner):
     return selected
 
 
-def run(root, bound, settings_path, end_points=schedule.DEFAULT_END_POINTS):
+def run(root, bound, end_points=schedule.DEFAULT_END_POINTS):
     schedule.require_design(bound)
+    reporting.validation_results(root, bound)
     from sftlib.sequence import ChildStop
     with ChildStop() as stop:
-        runner = Runner(root, bound["inputs"]["sft_work"], settings_path, stop, end_points)
+        runner = Runner(root, bound["inputs"]["sft_work"], stop, end_points)
         selected = prepare_runtime(root, bound, runner)
         if selected is None or stop.requested:
             atomic_json(root / "status.json", {"status": "paused", "operation": "runtime and batch selection"})
@@ -202,63 +192,12 @@ def run(root, bound, settings_path, end_points=schedule.DEFAULT_END_POINTS):
 
 
 def run_trajectories(root, bound, selected, runner, stop, end_points=schedule.DEFAULT_END_POINTS):
-    """Dispatch independent cells or the bound historical training recipe."""
-    if schedule.is_independent():
-        return run_independent_cells(root, bound, selected, runner, stop, end_points)
-    if schedule.is_forked():
-        from .fork_controller import run_trajectories as run_forked
-        return run_forked(root, bound, selected, runner, stop, end_points)
-    schedule.require_design(bound)
-    scope = schedule.campaign(end_points)
-    from .milestones import latest_restart
-    for trajectory in schedule.trajectories():
-        if stop.requested:
-            break
-        _, marker = latest_restart(root, bound, trajectory, selected)
-        step = marker["step"] if marker else 0
-        target = schedule.milestone(trajectory["on_policy_percent"], end_points)
-        if step > target["updates"]:
-            message(f"{trajectory['id']} already beyond {end_points:,} nominal points; moving to next mixture.")
-            continue
-        for nominal in schedule.evaluation_points(end_points):
-            if stop.requested:
-                break
-            item = schedule.milestone(trajectory["on_policy_percent"], nominal)
-            message(f"Trajectory {trajectory['id']} · milestone {nominal:,} nominal points "
-                    f"({item['points']:,} actual; update {item['updates']:,})")
-            if not check_completed_training(root, bound, item, selected):
-                if step > item["updates"]:
-                    message(f"{item['id']} has no retained snapshot and is behind the current checkpoint; skipping.")
-                    continue
-                if not train_with_recovery(root, trajectory, selected, runner, until_points=nominal):
-                    break
-                if not check_completed_training(root, bound, item, selected):
-                    break
-                step = item["updates"]
-            if not ensure_evaluation(root, bound, item, selected, runner):
-                break
-            reporting.summary(root, end_points)
-        else:
-            continue
-        break
-    result = reporting.summary(root, end_points)
-    atomic_json(root / "status.json", {
-        "status": "complete" if result["campaign_complete"] else "paused",
-        "campaign": scope, "skipped_trajectories": result["skipped_trajectories"],
-        "training_design": schedule.DESIGN, "complete_cells": result["complete_cells"],
-        "complete_milestones": result["complete_cells"],
-        "complete_trajectories": result["complete_trajectories"],
-    })
-
-
-def run_independent_cells(root, bound, selected, runner, stop, end_points):
     """Only a cell's own restart may initialize it beyond step zero."""
-    from .independent_schedule import trajectory
     schedule.require_design(bound)
     for item in schedule.active_milestones(end_points):
         if stop.requested:
             break
-        task = trajectory(item["on_policy_percent"], item["budget_points"])
+        task = schedule.trajectory(item["on_policy_percent"], item["budget_points"])
         if not check_completed_training(root, bound, item, selected):
             message(f"Independent cell {task['id']} · original student at step 0, "
                     "or this cell's own full-state restart")

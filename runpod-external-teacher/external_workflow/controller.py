@@ -14,7 +14,7 @@ from sftlib.console import message, run_logged
 from sftlib.core import CONFIGS, configure_local_storage
 from sftlib.sequence import ChildStop, verified_student
 from .reporting import display_quality
-from .sources import lock_path, student_label, weight_file
+from .sources import specifications, manifest, student_label, weight_file
 
 
 class ExternalOOM(RuntimeError):
@@ -70,7 +70,6 @@ class Runner:
 
 def definition(args):
     from gridlib.policy import settings
-    settings(args.settings)  # Reject a bad grid recipe before lengthy imports/evaluations.
     restored_identity = None
     if args.student == "restored":
         if args.restored_root is None or args.reference_python is None or not args.reference_python.is_file():
@@ -81,8 +80,7 @@ def definition(args):
             "restored_root": str(args.restored_root.resolve()) if args.student == "restored" else None,
             "reference_python": str(args.reference_python.expanduser().absolute()) if args.student == "restored" else None,
             "restored_checkpoint_complete_sha256": restored_identity,
-            "models_lock_sha256": sha256(lock_path(args.student, ROOT)),
-            "grid_settings_sha256": sha256(args.settings.resolve()),
+            "sources": specifications(args.student), "grid_settings": settings(),
             "grid_work": str(args.grid_work.resolve())}
 
 
@@ -90,16 +88,8 @@ def storage_projection(value):
     """Conservative remaining-space estimate from pinned sizes, not a fit claim."""
     from gridlib import schedule
     milestone_count = len(schedule.active_milestones())
-    task_count = len(schedule.PERCENTAGES)
-    fork_count = 0
-    if schedule.uses_tick_tasks():
-        if schedule.is_independent():
-            task_count = len(schedule.trajectories())
-        else:
-            from gridlib.fork_schedule import tasks
-            task_count = len(tasks())
-        fork_count = len(schedule.PERCENTAGES) * len(schedule.DESIGN.get("fork_points", []))
-    locked = read_json(lock_path(value["student"], ROOT))
+    task_count = len(schedule.trajectories())
+    locked = specifications(value["student"])
     specs = [locked["models"]["teacher"], locked["evaluation_data"]]
     label = student_label(value["student"])
     if label is not None:
@@ -119,15 +109,13 @@ def storage_projection(value):
         "canonical_models": student_bytes + (teacher_bytes + 1) // 2,
         # Conservative optimizer upper allowance: another full model per state,
         # though factored Adafactor typically needs substantially less.
-        f"grid_{task_count}_{'tasks' if schedule.uses_tick_tasks() else 'trajectories'}_two_rolling_restarts_each":
+        f"grid_{task_count}_tasks_two_rolling_restarts_each":
             task_count * 2 * 2 * student_bytes,
         f"grid_{milestone_count}_permanent_full_state_milestones": milestone_count * 2 * student_bytes,
         "grid_pilot_and_transient_checkpoints": 10 * student_bytes,
         "prepared_tables_and_data_caches_allowance": 10 * 1024 ** 3,
         "reports_and_miscellaneous_reserve": 5 * 1024 ** 3,
     }
-    if fork_count:
-        parts[f"grid_{fork_count}_permanent_full_state_trunk_forks"] = fork_count * 2 * student_bytes
     return {"components_bytes": parts, "projected_remaining_bytes": sum(parts.values()),
             "basis": "Pinned raw sizes; BF16 teacher at half FP32; conservative checkpoint/data allowances. "
                      "Already installed environments and copied restored inputs are excluded from remaining space. "
@@ -135,16 +123,34 @@ def storage_projection(value):
 
 
 def run(args):
-    """Recipe selection is process-local; never leak it to pair callers on error."""
-    from gridlib import schedule
     from sftlib.model_verification import enabled, policy as verification_policy
-    previous = schedule.recipe()
-    previous_seed = (schedule.trajectory(0)["selection_seed"] - 3) if schedule.is_independent() else None
-    try:
-        with verification_policy(getattr(args, "skip_model_verification", enabled())):
-            return _run(args)
-    finally:
-        schedule.configure(previous, seed=previous_seed)
+    with verification_policy(getattr(args, "skip_model_verification", enabled())):
+        return _run(args)
+
+
+def reuse_definition(saved, wanted, work):
+    """Keep approved legacy receipt bytes/identities; do not regenerate them."""
+    from gridlib.policy import settings
+    ignored = {"thresholds", "grid_work", "models_lock_sha256", "grid_settings_sha256", "sources", "grid_settings"}
+    semantic = lambda value: {key: item for key, item in value.items() if key not in ignored}
+    if semantic(saved) != semantic(wanted):
+        raise ValueError("Mode, source or settings changed; preserve this external work root")
+    pinned = manifest(saved, work)  # Embedded pins or hash-verified legacy snapshot.
+    if "sources" in wanted:
+        expected = wanted["sources"]
+        if (any(pinned["models"].get(key) != spec for key, spec in expected["models"].items())
+                or pinned["evaluation_data"] != expected["evaluation_data"]):
+            raise ValueError("Mode, source or settings changed; preserve this external work root")
+    if "grid_settings" in saved:
+        recorded = saved["grid_settings"]
+    else:
+        path = Path(work) / "grid_settings.json"
+        if sha256(path) != saved["grid_settings_sha256"]:
+            raise ValueError("Frozen legacy grid settings changed")
+        recorded = read_json(path)
+    if recorded != settings():
+        raise ValueError("Mode, source or settings changed; preserve this external work root")
+    return saved
 
 
 def _run(args):
@@ -152,15 +158,9 @@ def _run(args):
         args.restored_root if args.student == "restored" else None,
         args.reference_python if args.student == "restored" else None)
     from gridlib import schedule
-    from gridlib import policy
-    # Bind route draws to the same settings seed used by the isolated grid worker.
-    seed = policy.settings(args.settings)["seed"] if hasattr(args, "settings") else None
-    grid_recipe = schedule.configure(getattr(args, "grid_recipe", "auto"), grid, seed=seed)
+    schedule.configure(grid)
     schedule.validate_root(grid, allow_new=True)
     os.environ["POD_DISK"] = str(disk)
-    from plan import validate
-    selected_lock = lock_path(args.student, ROOT)
-    validate(read_json(ROOT / "scheme.json"), read_json(selected_lock))
     configure_local_storage(work)
     runtime(work)  # No GPU call; fail before downloads under the wrong environment.
     value = definition(args)
@@ -171,11 +171,7 @@ def _run(args):
             # Old thresholds are archived metadata, not a resume/admission policy.
             # Grid destination is operational, not part of immutable pair evidence.
             # Preserve the original definition/hashes even when selecting a new grid.
-            effective = lambda definition: {key: item for key, item in definition.items()
-                                            if key not in ("thresholds", "grid_work")}
-            if effective(original["definition"]) != effective(value):
-                raise ValueError("Mode, source or settings changed; preserve this external work root")
-            value = original["definition"]  # Preserve hashes of all completed legacy artifacts.
+            value = reuse_definition(original["definition"], value, work)
             if original.get("source_fingerprints") != code():
                 message("WARNING: source changed; valid artifacts/resumes are reused without a code-hash gate.")
         else:
@@ -188,27 +184,24 @@ def _run(args):
             atomic_json(path, {"definition": value, "run_id": uuid.uuid4().hex, "source_fingerprints": code()})
             atomic_json(work / "storage_plan.json", storage)
         pair_root(work).mkdir(exist_ok=True)
-        for target, source in ((work / "models.lock.json", selected_lock),
-                               (pair_root(work) / "models.lock.json", selected_lock),
-                               (work / "grid_settings.json", args.settings.resolve())):
-            if target.exists():
-                if sha256(target) != sha256(source):
-                    raise ValueError(f"Frozen configuration changed: {target}")
-            else:
-                shutil.copyfile(source, target)
+        # A historical interrupted run may lack only its pair-local receipt.
+        # Copy verified bytes, never reserialize them or generate new lock files.
+        if "sources" not in value:
+            target = pair_root(work) / "models.lock.json"
+            if not target.exists():
+                shutil.copyfile(work / "models.lock.json", target)
+            if sha256(target) != value["models_lock_sha256"]:
+                raise ValueError("Frozen pair source receipt changed")
         append(work / "source_provenance.jsonl", {"source_fingerprints": code()})
         from sftlib.model_verification import enabled, arguments
         append(work / "experiment_invocations.jsonl", {
-            "grid_work": str(grid), "grid_recipe": grid_recipe, "pair_definition_sha256": digest(value),
+            "grid_work": str(grid), "training_design": schedule.DESIGN["kind"],
+            "pair_definition_sha256": digest(value),
             "skip_model_verification": enabled(),
             "authorization": "explicit single-command run; no manual approval pauses"})
         if enabled():
             message("WARNING: model verification skipped for cached weight payloads only. "
                     "File sizes/metadata still checked; same-size changes are trusted.")
-        # Pair preparation/validation is recipe-independent, and its historical
-        # protocol is immutable evidence. Workers also start in legacy mode.
-        # The grid subprocess selects its own training protocol explicitly.
-        schedule.configure("legacy160")
         runner = Runner(work, stop)
 
         def status(phase, **extra):
@@ -231,7 +224,7 @@ def _run(args):
                 if not runner.worker(stage, python):
                     status("paused", stage=stage)
                     return
-            from .evaluation import cached_validation
+            from .evaluation import cached_validation, write_validation_results
             for role, initial in (("student", 16), ("teacher", 4)):
                 if cached_validation(work, role) is not None:
                     cache_path = pair_root(work) / "validation" / role
@@ -266,6 +259,7 @@ def _run(args):
                 if stop.requested:
                     status("paused")
                     return
+            write_validation_results(work)
             if not runner.worker("quality"):
                 status("paused")
                 return
@@ -275,9 +269,7 @@ def _run(args):
             approve(work)
             prefix = [sys.executable, "-u", "-B", str(REPO / "runpod-gkd/distill_grid.py"),
                        "--sft-work", str(pair_root(work)), "--work-dir", str(grid),
-                       *arguments(),
-                       "--recipe", grid_recipe,
-                       "--settings", str(work / "grid_settings.json")]
+                       *arguments()]
             status("grid_running", grid=str(grid))
             if not runner.call([*prefix, "run"], "grid-run"):
                 status("paused")
@@ -289,31 +281,4 @@ def _run(args):
             message("External-teacher grid complete. Download outputs before terminating the disposable Pod.")
         except BaseException as error:
             status("paused" if isinstance(error, KeyboardInterrupt) else "failed", error=str(error))
-            raise
-
-
-def development_smoke(args):
-    """Explicit opt-in development diagnostic; never update standard run status."""
-    work = args.work_dir.expanduser().resolve()
-    saved = read_json(work / "run.json")["definition"]
-    disk, work, _ = operational_paths(args.pod_disk, work, saved["grid_work"])
-    os.environ["POD_DISK"] = str(disk)
-    configure_local_storage(work)
-    runtime(work)
-    status_path = work / "development_smoke_status.json"
-    with RunLock(work / ".controller.lock"), ChildStop() as stop:
-        runner = Runner(work, stop)
-        try:
-            if not runner.worker("smoke"):
-                atomic_json(status_path, {"phase": "paused", "development_only": True})
-                return
-            report = pair_root(work) / "reports/smoke/report.json"
-            if read_json(report).get("passed") is not True:
-                raise ValueError("Development smoke/restart checks did not pass")
-            atomic_json(status_path, {"phase": "complete", "development_only": True, "report": str(report)})
-            message(f"Development smoke/restart checks complete: {report}. "
-                    "This report is not required or included in new pair approvals.")
-        except BaseException as error:
-            atomic_json(status_path, {"phase": "paused" if isinstance(error, KeyboardInterrupt) else "failed",
-                                      "development_only": True, "error": str(error)})
             raise

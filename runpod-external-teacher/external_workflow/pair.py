@@ -10,7 +10,7 @@ from .common import (PAIR_KIND, PROFILE, ROOT, atomic_json, code, digest, enviro
                      owned, pair_root, read_json, request, sha256, verify)
 from gridlib.policy import PAIR_PROTOCOL as PROTOCOL
 from . import quality_policy
-from .sources import STUDENT_MODES, import_history, student_label
+from .sources import STUDENT_MODES, import_history, student_label, manifest
 from sftlib.t5_contract import (CLASSIC_PROFILE, expected_profile, validate_config,
                                 validate_inventory, validate_scaling_evidence)
 
@@ -52,10 +52,9 @@ def inspect(root, full=True, check_runtime=True, *, _candidate=None):
             or pair.get("protocol") != PROTOCOL or pair.get("local_sft_updates") != 0
             or definition.get("student") not in STUDENT_MODES):
         raise ValueError("Incomplete/foreign external-pair schema or protocol")
-    lock_path = owned(root, "models.lock.json")
-    if sha256(lock_path) != pair["models_lock_sha256"] or pair["models_lock_sha256"] != definition["models_lock_sha256"]:
+    if "sources" not in definition and pair["models_lock_sha256"] != definition["models_lock_sha256"]:
         raise ValueError("Frozen external source lock changed")
-    locked = read_json(lock_path)
+    locked = manifest(definition, root)
     quality_overridden = "quality_override" in pair["artifacts"]
     legacy_smoke = "smoke" in pair["artifacts"]
     expected = expected_artifacts(definition, quality_overridden, legacy_smoke)
@@ -251,7 +250,7 @@ def approve(work):
     value = {"kind": PAIR_KIND, "status": "complete", "definition": definition,
              "quality_policy": "informational-only",
              "protocol": PROTOCOL, "local_sft_updates": 0, "artifacts": artifacts,
-             "models_lock_sha256": sha256(root / "models.lock.json"),
+             **({"models_lock_sha256": definition["models_lock_sha256"]} if "sources" not in definition else {}),
              "runtime": read_json(Path(work) / "native_runtime.json"),
              "approval": {"accepted": True, "definition_sha256": digest(definition),
                           "quality_complete_sha256": artifacts["quality"]["complete_sha256"],

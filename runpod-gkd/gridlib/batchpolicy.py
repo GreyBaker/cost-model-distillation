@@ -47,17 +47,11 @@ def saved_evaluation(root, selected):
 
 
 def ensure_evaluation(root, bound, selected):
-    from . import evalpilot, schedule
+    from . import schedule
     schedule.validate_root(root)
     path = root / "evaluation_pilot.json"
     if path.exists():
-        # Legacy transcript validation and identities stay exactly as before.
-        result = evalpilot.saved(root, bound, selected)
-        if result.get("mode") != MODE:
-            original = root / "evaluation_pilot_request.json"
-            evalpilot.record_provenance(root, evalpilot.request(root, bound, selected),
-                [read_json(original) if original.exists() else result["request"],
-                 *[read_json(entry["path"])["request"] for entry in result["result_files"]]], "reuse")
+        saved_evaluation(root, selected)
         return
     # Never reidentify completed evaluations/recovery records with a new policy.
     artifacts = list((root / "baseline").glob("evaluation*/COMPLETE.json"))

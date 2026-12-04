@@ -73,8 +73,37 @@ def cached_validation(work, role):
     return metrics
 
 
+def write_validation_results(work, output=None):
+    """Export measured original-pair scores; never modify the sealed evidence."""
+    results = {}
+    for role in ("student", "teacher"):
+        metrics = cached_validation(work, role)
+        if metrics is None:
+            results[role] = {"status": "pending"}
+            continue
+        directory = pair_root(work) / "validation" / role
+        results[role] = {
+            key: metrics[key] for key in ("status", "split", "n", "precision", "scores", "counts")
+            if key in metrics
+        }
+        results[role].update(
+            metrics_file=str(directory / "metrics.json"),
+            metrics_sha256=sha256(directory / "metrics.json"),
+            complete_sha256=sha256(directory / "COMPLETE.json"))
+    report = {
+        "description": "Original student and frozen teacher full-validation measurements, before GKD. "
+                       "Informational only; not publisher scores or admission gates.",
+        **results,
+    }
+    path = Path(output if output is not None else work) / "VALIDATION_RESULTS.json"
+    if not path.exists() or read_json(path) != report:
+        atomic_json(path, report)
+    return report
+
+
 def evaluate(work, role, batch_size):
     if cached_validation(work, role) is not None:
+        write_validation_results(work)
         message(f"External {role} validation cache hit; reusing {pair_root(work) / 'validation' / role}")
         return
     # Cache hits must not import ML libraries, load models or initialize CUDA.
@@ -141,6 +170,7 @@ def evaluate(work, role, batch_size):
                        "min_new_tokens": 0, "repetition_penalty": 1.0, "no_repeat_ngram_size": 0},
         "predictions_sha256": sha256(scratch / "predictions.jsonl")})
     publish(scratch, final, expected)
+    write_validation_results(work)
 
 
 def paired_rows(pair):

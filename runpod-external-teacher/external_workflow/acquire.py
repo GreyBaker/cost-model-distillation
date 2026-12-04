@@ -86,7 +86,8 @@ def source(work, label):
 
 def acquire(work):
     run = request(work)
-    locked = read_json(Path(work) / "models.lock.json")
+    from .sources import work_manifest
+    locked = work_manifest(work)
     names = ["teacher", "xsum"]
     label = student_label(run["definition"]["student"])
     if label is not None:
@@ -179,7 +180,8 @@ def verified_model_source(work, role):
             raise ValueError("Restored student changed since experiment creation")
         return path
     label = "teacher" if role == "teacher" else student_label(run["definition"]["student"])
-    spec = read_json(Path(work) / "models.lock.json")["models"][label]
+    from .sources import work_manifest
+    spec = work_manifest(work)["models"][label]
     path = source(work, label)
     verify(path, identity(work, "source", label=label, source=spec), trust_models=True)
     if any(not matches(owned(path, entry["path"]), entry, trust_model=True) for entry in spec["files"]):
