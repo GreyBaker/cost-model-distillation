@@ -101,19 +101,16 @@ def summary(root, end_points=schedule.DEFAULT_END_POINTS):
                       and marker.get("n") == metrics.get("n") and marker.get("identity") else "trained")
         elif status == "complete":
             status = "trained"  # No complete evaluation without a retained checkpoint.
-        own = [event for event in stages if event.get("cell") == item["id"]]
-        train_wall = sum(_seconds(event.get("seconds")) for event in own if event.get("operation") == "train")
         on, off = training.get("on_policy_examples", 0), training.get("off_policy_examples", 0)
         r2, base_r2 = metrics.get("scores", {}).get("rouge2"), baseline["scores"].get("rouge2")
         rows.append({
             "on_policy_percent": item["on_policy_percent"],
             "realized_online_example_fraction": on / (on + off) if on + off else None,
             "budget_points": item["budget_points"], "status": status,
-            "points": training.get("points"), "points_ticks": training.get("points_ticks"),
+            "points": training.get("points"),
             "on_policy_examples": training.get("on_policy_examples"),
             "off_policy_examples": training.get("off_policy_examples"), "updates": training.get("step"),
             "training_seconds": training.get("training_seconds"),
-            "training_wall_seconds": train_wall,
             "rouge1": metrics.get("scores", {}).get("rouge1"), "rouge2": r2,
             "rouge2_minus_sft": None if r2 is None or base_r2 is None else r2 - base_r2,
             "rougeL": metrics.get("scores", {}).get("rougeL"),

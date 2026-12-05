@@ -4,11 +4,45 @@ from __future__ import annotations
 import codecs
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
 
 _TQDM = None
+
+
+class StopRequest:
+    """Finish active work on the first signal; abort on the second.
+
+    Supervisors attach their active subprocess as ``child``. Training workers
+    leave it unset and check ``requested`` at optimizer-update boundaries.
+    """
+    def __init__(self):
+        self.requested, self.child, self.previous = False, None, {}
+
+    def handler(self, number, frame):
+        active = self.child is not None and self.child.poll() is None
+        if self.requested:
+            if active:
+                self.child.kill()
+            raise KeyboardInterrupt("Second interrupt: abort; resume latest complete checkpoint")
+        self.requested = True
+        if active:
+            self.child.send_signal(number)
+        message("Stop requested: finish active work, save and pause; no next worker will start.")
+
+    # Kept for callers that use the supervisor's historical handler name.
+    handle = handler
+
+    def __enter__(self):
+        for number in (signal.SIGINT, signal.SIGTERM):
+            self.previous[number] = signal.signal(number, self.handler)
+        return self
+
+    def __exit__(self, *args):
+        for number, previous in self.previous.items():
+            signal.signal(number, previous)
 
 
 def duration(seconds):

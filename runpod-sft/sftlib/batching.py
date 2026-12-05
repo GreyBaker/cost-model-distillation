@@ -5,14 +5,13 @@ import json
 import math
 from pathlib import Path
 import shutil
-import sys
 import time
 import uuid
 
 from . import assets, checkpoints, data
 from .core import ROOT, atomic_json, check_teacher_work, code_signature, read_json, sha256
 from .resume import PARTITION, config_compatible, effective_batch
-from .console import message, run_logged
+from .console import StopRequest, message, run_logged
 
 OOM_EXIT_CODE = 86
 PILOT_UPDATES = 3
@@ -135,13 +134,14 @@ def saved_pilot(work, value, runtime):
 
 
 def ensure_pilot(work, value, runtime, launch):
+    code = code_signature()
     if (work / "throughput_pilot.json").exists():
         result = saved_pilot(work, value, runtime)
         atomic_json(work / "pilot_reuse" / f"{uuid.uuid4().hex}.json", {
-            "code": code_signature(), "unix_time": time.time(),
+            "code": code, "unix_time": time.time(),
             "pilot_code": result.get("code", {}),
             "note": "Source hashes are provenance only; the once-only throughput pilot is reused."})
-        if result.get("code") != code_signature():
+        if result.get("code") != code:
             message("WARNING: SFT throughput pilot predates current source; reused without a code-hash gate.")
         return result
     expected = context(work, value, runtime)
@@ -154,7 +154,7 @@ def ensure_pilot(work, value, runtime, launch):
         prior = {name: sha256(work / name)
                  for name in ("microbatch_pilot.json", "training_batching.json")
                  if (work / name).is_file()}
-        request = {"context": expected, "anchor": source_anchor(work, value), "code": code_signature(),
+        request = {"context": expected, "anchor": source_anchor(work, value), "code": code,
                    "prior_largest_fit_artifacts": prior}
         atomic_json(request_path, request)
     files, trials = [], []
@@ -166,7 +166,7 @@ def ensure_pilot(work, value, runtime, launch):
         verify_trial(trial, expected, size)
         if trial.get("anchor") != request["anchor"]:
             raise ValueError("SFT pilot source checkpoint changed between candidates")
-        if trial.get("code") != code_signature():
+        if trial.get("code") != code:
             message("WARNING: reusing an SFT pilot candidate measured under different source code.")
         files.append({"path": str(output), "sha256": sha256(output)})
         trials.append(trial)
@@ -180,7 +180,7 @@ def ensure_pilot(work, value, runtime, launch):
     size = best["microbatch"]
     result = {"context": expected, "microbatch": size,
               "accumulation": effective_batch(value) // size, "anchor": request["anchor"],
-              "result_files": files, "code": code_signature(),
+              "result_files": files, "code": code,
               "mean_warmed_update_seconds": warmed_seconds(best),
               "selection": "minimum mean warmed update_seconds across all passing partitions; exact ties prefer larger microbatch"}
     atomic_json(work / "throughput_pilot.json", result)
@@ -226,14 +226,13 @@ class CudaOOM(RuntimeError):
 
 
 def launch_worker(root, config_dir, value, stop, operation, *extra):
+    from .sequence import command
     work = root / value["role"]
     attempt = uuid.uuid4().hex
     log = work / "logs" / f"{operation}-{attempt}.log"
     log.parent.mkdir(parents=True, exist_ok=True)
     report = work / "attempts" / f"{attempt}.json"
-    argv = [sys.executable, "-u", str(ROOT / "prepare_models.py"),
-            "--work-dir", str(root), "--config-dir", str(config_dir),
-            operation, "--role", value["role"], *map(str, extra)]
+    argv = command(root, config_dir, value["role"], operation, *extra)
     if operation == "_train":
         argv += ["--attempt-result", str(report)]
     started, code = time.monotonic(), None
@@ -259,7 +258,6 @@ def launch_worker(root, config_dir, value, stop, operation, *extra):
 
 def run(root, config_dir, value, *, resume=None, session_updates=None, pilot_only=False):
     """Model-free supervisor; each probe/retry runs in a new isolated process."""
-    from .sequence import ChildStop
     work = root / value["role"]
     check_teacher_work(work, value)
     assets.verify(work, value)
@@ -277,7 +275,7 @@ def run(root, config_dir, value, *, resume=None, session_updates=None, pilot_onl
     if session_updates is not None and (type(session_updates) is not int or session_updates < 1):
         raise ValueError("Session update cap must be positive")
     target = min(value["max_steps"], start + session_updates) if session_updates else value["max_steps"]
-    with ChildStop() as stop:
+    with StopRequest() as stop:
         launch = lambda operation, *extra: launch_worker(root, config_dir, value, stop, operation, *extra)
         runtime_path = work / "pilot_runtime.json"
         if not launch("_sft_runtime", "--output", runtime_path):
@@ -298,9 +296,7 @@ def run(root, config_dir, value, *, resume=None, session_updates=None, pilot_onl
             if step >= target:
                 return
             size = active_microbatch(work, value, runtime)
-            extra = ["--microbatch", size]
-            if target > step:
-                extra += ["--session-updates", target - step]
+            extra = ["--microbatch", size, "--session-updates", target - step]
             if checkpoint:
                 extra += ["--resume", "latest"]
             try:
@@ -311,8 +307,6 @@ def run(root, config_dir, value, *, resume=None, session_updates=None, pilot_onl
                 if (not (run_dir / "run.json").exists() or not checkpoints.completed(run_dir)):
                     raise RuntimeError("SFT OOM before a complete restart; no partial-gradient or base restart") from error
                 checkpoint = latest(work, value)
-                if checkpoint is None:
-                    raise RuntimeError("SFT OOM before a complete restart; no partial-gradient or base restart")
                 smaller = [candidate for candidate in candidates(value) if candidate < size]
                 if not smaller:
                     raise RuntimeError("SFT CUDA OOM at microbatch 1; no further reduction")
@@ -333,6 +327,38 @@ def runtime_worker(value, output):
     from .training import runtime
     device, info = runtime(value)
     atomic_json(output, {"environment": info, "total_memory": torch.cuda.get_device_properties(device).total_memory})
+
+
+def worker(work, value, args):
+    """Validate supervisor-owned outputs before loading a GPU worker."""
+    output = args.output.resolve() if args.output is not None else None
+    if args.command == "_sft_runtime":
+        if output != work / "pilot_runtime.json":
+            raise ValueError("Explicit role-local pilot runtime output required")
+        runtime_worker(value, output)
+    elif args.command == "_sft_pilot":
+        if (args.microbatch not in candidates(value) or output is None
+                or not output.is_relative_to(work / "throughput_pilots")):
+            raise ValueError("Explicit role-local SFT pilot candidate/output required")
+        pilot_worker(work, value, args.microbatch, output)
+    elif args.command == "_train":
+        from . import training
+        if (args.attempt_result is None
+                or not args.attempt_result.resolve().is_relative_to(work / "attempts")):
+            raise ValueError("Explicit role-local fresh attempt report required")
+        actual = active_microbatch(work, value, read_json(work / "pilot_runtime.json"))
+        if args.microbatch != actual:
+            raise ValueError("SFT worker batch differs from saved pilot/recovery policy")
+        import torch
+        try:
+            training.train(work, partition(value, actual), args.resume, args.session_updates)
+        except torch.cuda.OutOfMemoryError as error:
+            atomic_json(args.attempt_result.resolve(), {
+                "status": "cuda_oom", "operation": "train", "role": value["role"],
+                "microbatch": actual, "error": str(error)})
+            raise SystemExit(OOM_EXIT_CODE)
+    else:
+        raise ValueError(f"Unknown SFT worker: {args.command}")
 
 
 def pilot_worker(work, value, microbatch, output):
@@ -367,13 +393,7 @@ def pilot_worker(work, value, microbatch, output):
         tokenizer, model = modeling.load(source, device, True, value)
         opt = training.optimizer(model, value)
         if anchor["kind"] == "checkpoint":
-            state = torch.load(source / "training_state.pt", map_location="cpu", weights_only=True)
-            if (state["step"] != anchor["step"] or state["cursor"] != state["step"] * effective_batch(value)
-                    or not config_compatible(state.get("execution_config", run["config"]), value)):
-                raise ValueError("SFT pilot checkpoint state/cursor/recipe disagrees with its captured source")
-            opt.load_state_dict(state["optimizer"])
-            training.restore_rng(state["rng"])
-            del state
+            training.restore_checkpoint(source, opt, value, run, expected_step=anchor["step"])
         datasets = data.load(work)
         train = datasets["train"]
         if len(train) != data.COUNTS["train"] or len(datasets["validation"]) != data.COUNTS["validation"]:
@@ -399,24 +419,22 @@ def pilot_worker(work, value, microbatch, output):
                 bar.update()
         pilot_run = output.parent / f"{output.stem}-restart-{uuid.uuid4().hex}"
         pilot_run.mkdir(parents=True)
-        atomic_json(pilot_run / "run.json", {"run_id": uuid.uuid4().hex, "config": value,
-                    "signatures": {"context": request["context"]}, "kind": "discarded-sft-fit-pilot"})
+        pilot_definition = {"run_id": uuid.uuid4().hex, "config": value,
+                            "signatures": {"context": request["context"]}, "kind": "discarded-sft-fit-pilot"}
+        atomic_json(pilot_run / "run.json", pilot_definition)
         before = time.monotonic()
         saved = checkpoints.save(pilot_run, model, tokenizer, {
             "step": PILOT_UPDATES, "cursor": PILOT_UPDATES * effective_batch(value),
             "optimizer": opt.state_dict(), "rng": training.rng_state(),
             "execution_config": value, "synthetic_pilot": True}, "discarded-sft-pilot")
-        checkpoints.verify(saved, read_json(pilot_run / "run.json")["run_id"])
+        checkpoints.verify(saved, pilot_definition["run_id"])
         checkpoint_seconds = time.monotonic() - before
         peak = torch.cuda.max_memory_reserved(device)
         del model, opt
         torch.cuda.empty_cache()
         tokenizer, model = modeling.load(saved, device, True, value)
         opt = training.optimizer(model, value)
-        state = torch.load(saved / "training_state.pt", map_location="cpu", weights_only=True)
-        opt.load_state_dict(state["optimizer"])
-        training.restore_rng(state["rng"])
-        del state
+        training.restore_checkpoint(saved, opt, value, pilot_definition)
         resumed = training.update(model, tokenizer, opt, rows, value, device)
         before = time.monotonic()
         validation = training.validation_loss(model, tokenizer, datasets["validation"], value, device)
@@ -430,7 +448,7 @@ def pilot_worker(work, value, microbatch, output):
                   "pilot_checkpoint": str(saved),
                   "pilot_checkpoint_complete": read_json(saved / "COMPLETE.json"),
                   "pilot_checkpoint_discarded": True,
-                  "mean_warmed_update_seconds": sum(r["update_seconds"] for r in records[1:]) / (PILOT_UPDATES - 1)}
+                  "mean_warmed_update_seconds": warmed_seconds({"updates": records})}
     except torch.cuda.OutOfMemoryError as error:
         result = {"status": "oom", "error": str(error)}
     finally:

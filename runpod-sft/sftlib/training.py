@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import random
-import signal
 import time
 import uuid
 
@@ -10,7 +9,7 @@ from . import assets, checkpoints, data, modeling
 from .core import (Cursor, atomic_json, checkpoint_due, code_signature, environment,
                    lr_for_update, read_json, recipe_evidence, sha256)
 from .resume import config_compatible, record_migration, signatures_compatible
-from .console import duration, message, progress
+from .console import StopRequest, duration, message, progress
 
 
 def seed(value):
@@ -38,26 +37,6 @@ def restore_rng(state):
     torch.cuda.set_rng_state_all(state["cuda"])
     value = state["numpy"]
     np.random.set_state((value[0], np.asarray(value[1], dtype=np.uint32), value[2], value[3], value[4]))
-
-
-class StopRequest:
-    def __init__(self):
-        self.requested, self.previous = False, {}
-
-    def handler(self, number, frame):
-        if self.requested:
-            raise KeyboardInterrupt("Second interrupt: abort; resume latest complete checkpoint")
-        self.requested = True
-        print("Stop requested: finish current optimizer update, save and pause.", flush=True)
-
-    def __enter__(self):
-        for number in (signal.SIGINT, signal.SIGTERM):
-            self.previous[number] = signal.signal(number, self.handler)
-        return self
-
-    def __exit__(self, *args):
-        for number, previous in self.previous.items():
-            signal.signal(number, previous)
 
 
 def validation_loss(model, tokenizer, dataset, value, device):
@@ -101,6 +80,24 @@ def optimizer(model, value):
                      scale_parameter=value.get("scale_parameter", False), relative_step=False, warmup_init=False)
 
 
+def restore_checkpoint(checkpoint, opt, value, run, *, signatures=None, expected_step=None):
+    """Restore the same validated optimizer/RNG state for training and pilots."""
+    import torch
+    state = torch.load(checkpoint / "training_state.pt", map_location="cpu", weights_only=True)
+    if not config_compatible(state.get("execution_config", run["config"]), value):
+        raise ValueError("Saved execution configuration is not batch-partition compatible")
+    if signatures is not None and not signatures_compatible(
+            state.get("execution_signatures", run["signatures"]), signatures):
+        raise ValueError("Saved execution assets/data are not compatible")
+    step = read_json(checkpoint / "COMPLETE.json")["step"] if expected_step is None else expected_step
+    count = value["microbatch_size"] * value["gradient_accumulation_steps"]
+    if state["step"] != step or state["cursor"] != step * count:
+        raise ValueError("Checkpoint step/example cursor mismatch")
+    opt.load_state_dict(state["optimizer"])
+    restore_rng(state["rng"])
+    return state
+
+
 def update(model, tokenizer, opt, rows, value, device):
     """Same full-effective-batch SFT update for real training and discarded fit probes."""
     import torch
@@ -118,10 +115,7 @@ def update(model, tokenizer, opt, rows, value, device):
         source_tokens += int(inputs["attention_mask"].sum().item())
         target_tokens += data.target_count(batch)
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            if value.get("z_loss", 0):
-                loss = modeling.loss_sum(model, inputs, labels, z_loss=value["z_loss"]) / denominator
-            else:
-                loss = modeling.loss_sum(model, inputs, labels) / denominator
+            loss = modeling.loss_sum(model, inputs, labels, z_loss=value.get("z_loss", 0.0)) / denominator
         if not torch.isfinite(loss):
             raise FloatingPointError("Nonfinite SFT loss; no precision fallback")
         total_loss += float(loss.detach().item())
@@ -188,18 +182,11 @@ def train(work, value, resume=None, session_updates=None):
     cursor = Cursor(len(datasets["train"]), value["data_seed"])
     step, tokens_seen = 0, {"source": 0, "target": 0}
     if checkpoint:
-        state = torch.load(checkpoint / "training_state.pt", map_location="cpu", weights_only=True)
-        if not config_compatible(state.get("execution_config", run["config"]), value):
-            raise ValueError("Saved execution configuration is not batch-partition compatible")
-        if not signatures_compatible(state.get("execution_signatures", run["signatures"]), signatures):
-            raise ValueError("Saved execution assets/data are not compatible")
-        opt.load_state_dict(state["optimizer"])
+        state = restore_checkpoint(checkpoint, opt, value, run, signatures=signatures,
+                                   expected_step=marker["step"])
         step = state["step"]
         cursor.position = state["cursor"]
         tokens_seen = state["tokens_seen"]
-        if step != marker["step"] or cursor.position != step * value["microbatch_size"] * value["gradient_accumulation_steps"]:
-            raise ValueError("Checkpoint step/example cursor mismatch")
-        restore_rng(state["rng"])
         del state
     start_step, last_saved = step, step if checkpoint else -1
     torch.cuda.reset_peak_memory_stats(device)

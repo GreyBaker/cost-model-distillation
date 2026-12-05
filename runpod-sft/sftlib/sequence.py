@@ -1,11 +1,7 @@
 """Serial subprocess controller; holds no model or CUDA allocations itself."""
 from __future__ import annotations
 
-import json
-import os
 from pathlib import Path
-import signal
-import subprocess
 import sys
 import time
 import uuid
@@ -13,7 +9,7 @@ import uuid
 from . import assets, checkpoints, data, inference
 from .core import ROOT, SPEC, RunLock, atomic_json, check_teacher_work, code_signature, config, read_json, sha256
 from .resume import config_compatible, record_migration
-from .console import message, run_logged
+from .console import StopRequest as ChildStop, message, run_logged
 
 ORDER = ("student", "teacher")
 
@@ -87,30 +83,6 @@ def verified_role(root, config_dir, role):
 
 def verified_student(root, config_dir):
     return verified_role(root, config_dir, "student")
-
-
-class ChildStop:
-    def __init__(self):
-        self.requested, self.child, self.previous = False, None, {}
-
-    def handle(self, number, frame):
-        if self.requested:
-            if self.child and self.child.poll() is None:
-                self.child.kill()
-            raise KeyboardInterrupt("Second signal: abort controller; use latest complete role checkpoint")
-        self.requested = True
-        if self.child and self.child.poll() is None:
-            self.child.send_signal(number)
-        print("Sequence stop requested; no next role will be started.", flush=True)
-
-    def __enter__(self):
-        for number in (signal.SIGINT, signal.SIGTERM):
-            self.previous[number] = signal.signal(number, self.handle)
-        return self
-
-    def __exit__(self, *args):
-        for number, previous in self.previous.items():
-            signal.signal(number, previous)
 
 
 def run(root, config_dir, reuse_student=False, reuse_sft=False):

@@ -2,12 +2,11 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 from pathlib import Path
 
-from sftlib.core import (CONFIGS, SPEC, RunLock, asset_spec, atomic_json, check_teacher_work, config,
-                          configure_local_storage, read_json, recipe_evidence)
+from sftlib.core import (CONFIGS, RunLock, asset_spec, atomic_json, check_teacher_work, config,
+                         configure_local_storage, read_json, recipe_evidence)
 from sftlib.console import output as display
 
 
@@ -18,62 +17,61 @@ def plan(root, config_dir):
         value = config(role, config_dir)
         spec = asset_spec(value)
         batch = value["microbatch_size"] * value["gradient_accumulation_steps"]
-        roles[role] = {"config": value, "base": {name: spec["model"][name] for name in ("repo_id", "revision")},
-                        "work": str(root / role), "effective_batch": batch,
-                        "recipe_evidence": recipe_evidence(value),
-                        "example_presentations": value["max_steps"] * batch,
-                        "sft_microbatch_pilot": {
-                            "partitions_largest_first": [f"{size}x{batch // size}" for size in candidates(value)],
-                             "discarded_updates_per_candidate": PILOT_UPDATES,
-                             "warmup_updates": 1, "timed_updates": PILOT_UPDATES - 1,
-                            "reload_updates": 1, "reserved_fraction_limit": RESERVED_FRACTION_LIMIT,
-                             "selection": "minimum mean warmed update_seconds over ALL fitting partitions; once per role"},
-                         "periodic_greedy_monitor": False,
-                       "download_bytes": sum(item["bytes"] for group in spec.values() for item in group["files"])}
+        roles[role] = {
+            "config": value, "base": {name: spec["model"][name] for name in ("repo_id", "revision")},
+            "work": str(root / role), "effective_batch": batch,
+            "recipe_evidence": recipe_evidence(value),
+            "example_presentations": value["max_steps"] * batch,
+            "sft_microbatch_pilot": {
+                "partitions_largest_first": [f"{size}x{batch // size}" for size in candidates(value)],
+                "discarded_updates_per_candidate": PILOT_UPDATES,
+                "warmup_updates": 1, "timed_updates": PILOT_UPDATES - 1,
+                "reload_updates": 1, "reserved_fraction_limit": RESERVED_FRACTION_LIMIT,
+                "selection": "minimum mean warmed update_seconds over ALL fitting partitions; once per role"},
+            "periodic_greedy_monitor": False,
+            "download_bytes": sum(item["bytes"] for group in spec.values() for item in group["files"]),
+        }
     return {"operation": "plan only; no ML imports, downloads, CUDA calls or training", "order": ["student", "teacher"],
             "roles": roles, "automatic_time_limit": None, "export": "separate BF16 safetensors with serialization parity probes",
             "hardware": "one native-BF16 CUDA GPU; planned 80 GB-class A100/H100; no name restriction",
             "storage": "One disposable on-Pod disk for source, venv, caches, temp, data and outputs; "
                        "target 150 GB available for SFT plus the later grid; no separate disk or persistence assumed",
-             "evidence_boundary": "Student recipe unchanged. Teacher adapts public T5X XL/XSum: batch128, "
-                                  "8K updates, parameter-scaled Adafactor 5e-4, warmup800, cooldown6K-8K, "
-                                  "z-loss1e-4 and fixed divisor233472 at 1024/64. Not exact GKD-author SFT."}
+            "evidence_boundary": "Student recipe unchanged. Teacher adapts public T5X XL/XSum: batch128, "
+                                 "8K updates, parameter-scaled Adafactor 5e-4, warmup800, cooldown6K-8K, "
+                                 "z-loss1e-4 and fixed divisor233472 at 1024/64. Not exact GKD-author SFT."}
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work-dir", type=Path, default=Path(os.environ.get("SFT_WORK", "work")),
                         help="Directory on the short-lived on-Pod disk; source pod_env.sh to set SFT_WORK")
     parser.add_argument("--config-dir", type=Path, default=CONFIGS)
     parser.add_argument("--json", action="store_true", help="JSON for reports instead of readable text")
+    role = argparse.ArgumentParser(add_help=False)
+    role.add_argument("--role", choices=["student", "teacher"], required=True)
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("plan", help="Read-only plan (default)")
     prepare = commands.add_parser("prepare", help="Explicit pinned downloads and local train/validation tokenization")
     prepare.add_argument("--role", choices=["student", "teacher", "both"], default="both")
     prepare.add_argument("--assets-only", action="store_true")
     prepare.add_argument("--from-assets", type=Path, help="Import existing pinned student/teacher/xsum asset subdirectories instead of downloading")
-    preflight = commands.add_parser("preflight", help="ON THE POD: verify inputs and inspect CUDA/BF16; no model load")
-    preflight.add_argument("--role", choices=["student", "teacher"], required=True)
-    train = commands.add_parser("train", help="Train one role, optionally with an additional-update pilot cap")
-    train.add_argument("--role", choices=["student", "teacher"], required=True)
+    commands.add_parser("preflight", parents=[role], help="Verify inputs and CUDA/BF16 without loading a model")
+    train = commands.add_parser("train", parents=[role], help="Train or resume one role")
     train.add_argument("--resume", choices=["latest"])
     train.add_argument("--session-updates", type=int)
     train.add_argument("--accept-reconstructed-recipe", action="store_true")
-    pilot = commands.add_parser("pilot", help="ON POD: search SFT partitions for fastest warmed update; discarded weights")
-    pilot.add_argument("--role", choices=["student", "teacher"], required=True)
+    commands.add_parser("pilot", parents=[role], help="Find the fastest fitting SFT batch partition; discard probe weights")
+    worker_args = argparse.ArgumentParser(add_help=False)
+    worker_args.add_argument("--output", type=Path)
+    worker_args.add_argument("--microbatch", type=int)
+    worker_args.add_argument("--resume", choices=["latest"])
+    worker_args.add_argument("--session-updates", type=int)
+    worker_args.add_argument("--attempt-result", type=Path)
     for name in ("_sft_runtime", "_sft_pilot", "_train"):
-        worker = commands.add_parser(name, help=argparse.SUPPRESS)
-        worker.add_argument("--role", choices=["student", "teacher"], required=True)
-        worker.add_argument("--output", type=Path)
-        worker.add_argument("--microbatch", type=int)
-        worker.add_argument("--resume", choices=["latest"])
-        worker.add_argument("--session-updates", type=int)
-        worker.add_argument("--attempt-result", type=Path)
-    export = commands.add_parser("export", help="ON THE POD: verified BF16 export of a complete role")
-    export.add_argument("--role", choices=["student", "teacher"], required=True)
+        commands.add_parser(name, parents=[role, worker_args], help=argparse.SUPPRESS)
+    export = commands.add_parser("export", parents=[role], help="Export a complete role as verified BF16 safetensors")
     export.add_argument("--allow-partial", action="store_true", help="Labeled pilot export, never a final prepared pair")
-    evaluate = commands.add_parser("evaluate", help="ON THE POD: greedy full validation ROUGE of a final BF16 role export")
-    evaluate.add_argument("--role", choices=["student", "teacher"], required=True)
+    evaluate = commands.add_parser("evaluate", parents=[role], help="Evaluate a final BF16 export with greedy ROUGE")
     evaluate.add_argument("--output-dir", type=Path)
     evaluate.add_argument("--limit", type=int, default=0, help="0 = all 11,332 validation examples")
     run = commands.add_parser("run", help="ON THE POD: serial student train/export/eval, then teacher train/export/eval")
@@ -85,12 +83,15 @@ def main():
                        help="Verify both restored complete roles and rebuild the pair manifest; no SFT workers")
     commands.add_parser("verify-student", help="Read-only hashes/provenance/full-evaluation check of a restored SFT student")
     commands.add_parser("status", help="Read-only status of both roles; no ML imports")
-    estimate = commands.add_parser("estimate", help="Read-only pilot-based remaining/full training time and compute USD")
-    estimate.add_argument("--role", choices=["student", "teacher"], required=True)
+    estimate = commands.add_parser("estimate", parents=[role], help="Project training time and cost from saved measurements")
     estimate.add_argument("--hourly-rate", type=float, required=True)
     verify = commands.add_parser("verify-export", help="Offline export hash verification; no ML imports")
     verify.add_argument("directory", type=Path)
-    args = parser.parse_args()
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
     root, config_dir = args.work_dir.expanduser().resolve(), args.config_dir.expanduser().resolve()
     operation = args.command or "plan"
     if operation == "plan":
@@ -124,17 +125,17 @@ def main():
         return
     if any(path.name.lower() == "results_and_temp" for path in (root, *root.parents)):
         raise ValueError("results_and_temp is immutable; restore copies into a separate SFT work directory")
+    fresh_training = ((operation == "run" and not args.reuse_sft)
+                      or (operation == "train" and not args.resume))
+    if fresh_training and not args.accept_reconstructed_recipe:
+        raise ValueError("Review the recipes with --json plan, then pass --accept-reconstructed-recipe")
+    # Only operational commands cross this boundary: reports never initialize storage.
+    configure_local_storage(root)
     if operation == "run":
-        if not args.accept_reconstructed_recipe and not args.reuse_sft:
-            raise ValueError("Read DECISIONS.md, then pass --accept-reconstructed-recipe")
-        configure_local_storage(root)
         from sftlib.sequence import run
         run(root, config_dir, reuse_student=args.reuse_student, reuse_sft=args.reuse_sft)
         return
     if operation in ("train", "pilot"):
-        if operation == "train" and not args.resume and not args.accept_reconstructed_recipe:
-            raise ValueError("Read DECISIONS.md, then pass --accept-reconstructed-recipe")
-        configure_local_storage(root)
         from sftlib.batching import run
         # Supervisor and GPU workers must never contend for the same lock.
         with RunLock(root / ".training-controller.lock"):
@@ -144,65 +145,33 @@ def main():
                 pilot_only=operation == "pilot")
         return
     if operation == "prepare" and args.role == "both":
-        configure_local_storage(root)
         import subprocess
-        import sys
-        from sftlib.core import ROOT
+        from sftlib.sequence import command
         # Distinct supervisor lock: child role workers acquire the global writer
         # lock themselves. Never hold that same lock in the waiting parent.
         with RunLock(root / ".prepare-sequence.lock"):
             for role in ("student", "teacher"):
-                command = [sys.executable, str(ROOT / "prepare_models.py"), "--work-dir", str(root),
-                           "--config-dir", str(config_dir), "prepare", "--role", role]
+                argv = command(root, config_dir, role, "prepare")
                 if args.assets_only:
-                    command.append("--assets-only")
+                    argv.append("--assets-only")
                 if args.from_assets:
-                    command += ["--from-assets", str(args.from_assets.resolve())]
-                subprocess.run(command, check=True)
+                    argv += ["--from-assets", str(args.from_assets.resolve())]
+                subprocess.run(argv, check=True)
         return
-    # Only explicit operational subcommands write, import ML or access the network.
-    configure_local_storage(root)
     with RunLock(root / ".writer.lock"):
+        value = config(args.role, config_dir)
+        work = root / args.role
         if operation == "prepare":
             from sftlib import assets
-            value = config(args.role, config_dir)
-            work = root / args.role
             check_teacher_work(work, value)
             assets.acquire(work, value, args.from_assets.resolve() if args.from_assets else None)
             if not args.assets_only:
                 from sftlib.data import prepare
                 prepare(work, value)
             return
-        value = config(args.role, config_dir)
-        work = root / args.role
-        if operation == "_sft_runtime":
-            from sftlib.batching import runtime_worker
-            if args.output is None or args.output.resolve() != work / "pilot_runtime.json":
-                raise ValueError("Explicit role-local pilot runtime output required")
-            runtime_worker(value, args.output.resolve())
-        elif operation == "_sft_pilot":
-            from sftlib.batching import pilot_worker, candidates
-            if (args.microbatch not in candidates(value) or args.output is None
-                    or not args.output.resolve().is_relative_to(work / "throughput_pilots")):
-                raise ValueError("Explicit role-local SFT pilot candidate/output required")
-            pilot_worker(work, value, args.microbatch, args.output.resolve())
-        elif operation == "_train":
-            from sftlib.batching import OOM_EXIT_CODE, active_microbatch, partition
-            if (args.attempt_result is None
-                    or not args.attempt_result.resolve().is_relative_to(work / "attempts")):
-                raise ValueError("Explicit role-local fresh attempt report required")
-            actual = active_microbatch(work, value, read_json(work / "pilot_runtime.json"))
-            if args.microbatch != actual:
-                raise ValueError("SFT worker batch differs from saved pilot/recovery policy")
-            import torch
-            from sftlib.training import train
-            try:
-                train(work, partition(value, actual), args.resume, args.session_updates)
-            except torch.cuda.OutOfMemoryError as error:
-                atomic_json(args.attempt_result.resolve(), {
-                    "status": "cuda_oom", "operation": "train", "role": args.role,
-                    "microbatch": actual, "error": str(error)})
-                raise SystemExit(OOM_EXIT_CODE)
+        if operation in ("_sft_runtime", "_sft_pilot", "_train"):
+            from sftlib.batching import worker
+            worker(work, value, args)
         elif operation == "preflight":
             from sftlib import assets, data, modeling
             from sftlib.core import environment
