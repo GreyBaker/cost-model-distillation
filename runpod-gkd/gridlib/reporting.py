@@ -103,7 +103,6 @@ def summary(root, end_points=schedule.DEFAULT_END_POINTS):
             status = "trained"  # No complete evaluation without a retained checkpoint.
         own = [event for event in stages if event.get("cell") == item["id"]]
         train_wall = sum(_seconds(event.get("seconds")) for event in own if event.get("operation") == "train")
-        eval_wall = sum(_seconds(event.get("seconds")) for event in own if event.get("operation") == "evaluate")
         on, off = training.get("on_policy_examples", 0), training.get("off_policy_examples", 0)
         r2, base_r2 = metrics.get("scores", {}).get("rouge2"), baseline["scores"].get("rouge2")
         rows.append({
@@ -114,7 +113,7 @@ def summary(root, end_points=schedule.DEFAULT_END_POINTS):
             "on_policy_examples": training.get("on_policy_examples"),
             "off_policy_examples": training.get("off_policy_examples"), "updates": training.get("step"),
             "training_seconds": training.get("training_seconds"),
-            "training_wall_seconds": train_wall, "total_stage_wall_seconds": train_wall + eval_wall,
+            "training_wall_seconds": train_wall,
             "rouge1": metrics.get("scores", {}).get("rouge1"), "rouge2": r2,
             "rouge2_minus_sft": None if r2 is None or base_r2 is None else r2 - base_r2,
             "rougeL": metrics.get("scores", {}).get("rougeL"),
